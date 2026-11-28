@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.10 (2026-11-29)
 
 - Fixed: the search page's start screen listed no Gemini, Gopher, IRC or Yggdrasil sites. Their
   chips counted their pages, but only the networks before them had a list of sites and "See
