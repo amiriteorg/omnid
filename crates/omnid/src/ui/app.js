@@ -191,6 +191,10 @@ function siteKey(url) {
   const root = url.match(/^(ip[fn]s):\/\/([^/?#]+)/);
   if (root) return `${root[1]}:${root[2]}`;
   if (url.startsWith("nostr:")) return url;
+  // By host, as on the web; read here, as an older WebView finds no host in
+  // an address whose scheme it does not know, and would make one row of all.
+  const host = url.match(/^(?:gemini|gopher|ircs?):\/\/([^/?#]+)/i);
+  if (host) return host[1].toLowerCase();
   try {
     return new URL(url).host.replace(/^www\./, "");
   } catch {
@@ -326,7 +330,7 @@ function checkedNetworks() {
 
 // Networks with the most results first, so the ones that have any are on
 // screen; ties keep the usual order.
-const NETWORK_ORDER = ["onion", "clearnet", "magnet", "i2p", "hyphanet", "ipfs", "nostr"];
+const NETWORK_ORDER = ["onion", "clearnet", "magnet", "i2p", "hyphanet", "ipfs", "nostr", "gemini", "gopher", "irc", "yggdrasil"];
 const byCount = (counts) => (a, b) => (counts[b] ?? 0) - (counts[a] ?? 0) || NETWORK_ORDER.indexOf(a) - NETWORK_ORDER.indexOf(b);
 
 function showCounts(counts) {
@@ -489,7 +493,7 @@ async function explore(networks) {
   }
 }
 
-const GROUP_TITLES = { onion: "Onion sites", clearnet: "On the web", magnet: "Torrents", i2p: "I2P sites", hyphanet: "Hyphanet sites", ipfs: "On IPFS", nostr: "On Nostr" };
+const GROUP_TITLES = { onion: "Onion sites", clearnet: "On the web", magnet: "Torrents", i2p: "I2P sites", hyphanet: "Hyphanet sites", ipfs: "On IPFS", nostr: "On Nostr", gemini: "Gemini capsules", gopher: "Gopher holes", irc: "On IRC", yggdrasil: "Yggdrasil sites" };
 
 function exploreGroup(network, count, hits) {
   const all = el("button", { type: "button" }, "See all");

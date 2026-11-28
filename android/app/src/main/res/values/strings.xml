@@ -180,6 +180,10 @@
     <string name="network_hyphanet">Hyphanet</string>
     <string name="network_ipfs">IPFS</string>
     <string name="network_nostr">Nostr</string>
+    <string name="network_gemini">Gemini</string>
+    <string name="network_gopher">Gopher</string>
+    <string name="network_irc">IRC</string>
+    <string name="network_yggdrasil">Yggdrasil</string>
 
     <!-- Downloads. -->
     <string name="download">Download</string>

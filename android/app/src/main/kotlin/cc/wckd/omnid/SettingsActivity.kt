@@ -346,17 +346,7 @@ class SettingsActivity : Activity() {
         },
     )
 
-    private fun networkName(network: String) = getString(
-        when (network) {
-            "onion" -> R.string.network_onion
-            "clearnet" -> R.string.network_web
-            "magnet" -> R.string.network_torrents
-            "i2p" -> R.string.network_i2p
-            "ipfs" -> R.string.network_ipfs
-            "nostr" -> R.string.network_nostr
-            else -> R.string.network_hyphanet
-        },
-    )
+    private fun networkName(network: String) = getString(Settings.NETWORK_NAMES.getValue(network))
 
     private fun networksName(chosen: Set<String>) =
         if (chosen.size == Settings.NETWORKS.size) getString(R.string.settings_networks_all)

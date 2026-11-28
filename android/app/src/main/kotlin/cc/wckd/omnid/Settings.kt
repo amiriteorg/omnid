@@ -53,17 +53,35 @@ internal object Settings {
 
     fun crawlSpeed(stored: String?): CrawlSpeed = CrawlSpeed.entries.firstOrNull { it.name == stored } ?: CrawlSpeed.NORMAL
 
-    /** The search page's networks, in its own words (app.js), in the order its chips show. */
-    val NETWORKS = listOf("onion", "clearnet", "magnet", "i2p", "hyphanet", "ipfs", "nostr")
+    /** The search page's networks, in its own words (app.js) and the order its chips show, with their names. */
+    val NETWORK_NAMES = linkedMapOf(
+        "onion" to R.string.network_onion,
+        "clearnet" to R.string.network_web,
+        "magnet" to R.string.network_torrents,
+        "i2p" to R.string.network_i2p,
+        "hyphanet" to R.string.network_hyphanet,
+        "ipfs" to R.string.network_ipfs,
+        "nostr" to R.string.network_nostr,
+        "gemini" to R.string.network_gemini,
+        "gopher" to R.string.network_gopher,
+        "irc" to R.string.network_irc,
+        "yggdrasil" to R.string.network_yggdrasil,
+    )
+    val NETWORKS = NETWORK_NAMES.keys.toList()
     const val SEARCH_NETWORKS = "search_networks"
+
+    /** What 0.1.9 and earlier stored for every network: the seven they had. */
+    private val EVERY_NETWORK_UNTIL_0_1_9 = setOf("onion", "clearnet", "magnet", "i2p", "hyphanet", "ipfs", "nostr")
 
     /** The networks a search starts with: every one unless some were stored; never none. */
     fun networks(stored: String?): Set<String> {
         val chosen = stored.orEmpty().split(',').map(String::trim).filter { it in NETWORKS }.toSet()
-        return chosen.ifEmpty { NETWORKS.toSet() }
+        return if (chosen == EVERY_NETWORK_UNTIL_0_1_9) NETWORKS.toSet() else chosen.ifEmpty { NETWORKS.toSet() }
     }
 
-    fun storeNetworks(chosen: Set<String>): String = NETWORKS.filter { it in chosen }.joinToString(",")
+    /** Every network is stored as none chosen, so a network a later version adds is on too. */
+    fun storeNetworks(chosen: Set<String>): String =
+        if (chosen.containsAll(NETWORKS)) "" else NETWORKS.filter { it in chosen }.joinToString(",")
 
     /** Languages to rank first, as typed: "" for the phone's own. */
     const val SEARCH_LANGUAGES = "search_languages"
