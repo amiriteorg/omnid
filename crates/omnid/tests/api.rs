@@ -253,6 +253,29 @@ async fn serves_the_page_with_a_strict_policy() {
 }
 
 #[tokio::test]
+async fn the_page_shows_every_network() {
+    // Each network has a chip, and its sites a list on the start page: one
+    // left out of app.js's lists has its pages counted but never listed.
+    let api = api(None);
+    let text = |path: &'static str| {
+        let router = api.router.clone();
+        async move {
+            let response = router.oneshot(get(path).body(Body::empty()).unwrap()).await.unwrap();
+            String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+        }
+    };
+    let (page, script) = (text("/").await, text("/app.js").await);
+    let line =
+        |start: &str| script.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("{start}")).to_owned();
+    let (order, titles) = (line("const NETWORK_ORDER = "), line("const GROUP_TITLES = "));
+    for network in Network::ALL.map(Network::as_str) {
+        assert!(page.contains(&format!(r#"value="{network}""#)), "a chip for {network}");
+        assert!(order.contains(&format!(r#""{network}""#)), "{network} in NETWORK_ORDER");
+        assert!(titles.contains(&format!(" {network}: ")), "{network} in GROUP_TITLES");
+    }
+}
+
+#[tokio::test]
 async fn sends_ipfs_addresses_to_the_gateway() {
     // Outside the app, an IPFS result links here and the gateway serves it,
     // the CID in its canonical form.

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: the search page's start screen listed no Gemini, Gopher, IRC or Yggdrasil sites. Their
+  chips counted their pages, but only the networks before them had a list of sites and "See
+  all", and with only their chips on the screen said there was nothing on the networks you
+  picked. Each has its list now. In the app, Settings → Networks to search offers them too; it
+  offered the first seven networks only. "Every network" saved there before stays every network,
+  the new ones included, and is now kept so that networks a later version adds are on as well.
+
 ## 0.1.9 (2026-11-25)
 
 - IRC is off by default, in the daemon and in the app. The app crawls through Tor, and most IRC

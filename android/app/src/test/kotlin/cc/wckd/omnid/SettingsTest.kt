@@ -22,9 +22,27 @@ class SettingsTest {
     fun searchesEveryNetworkUnlessSomeWereChosen() {
         assertEquals(Settings.NETWORKS.toSet(), Settings.networks(null))
         assertEquals(Settings.NETWORKS.toSet(), Settings.networks(""))
-        assertEquals("never none", Settings.NETWORKS.toSet(), Settings.networks("gopher"))
-        assertEquals(setOf("onion", "i2p"), Settings.networks("i2p, onion,gopher"))
+        assertEquals("never none", Settings.NETWORKS.toSet(), Settings.networks("usenet"))
+        assertEquals(setOf("onion", "i2p"), Settings.networks("i2p, onion,usenet"))
         assertEquals("onion,i2p", Settings.storeNetworks(setOf("i2p", "onion")))
+        assertEquals(setOf("gemini", "gopher"), Settings.networks(Settings.storeNetworks(setOf("gopher", "gemini"))))
+    }
+
+    @Test
+    fun keepsEveryNetworkOnWhenEveryOneWasChosen() {
+        // Stored as "every network", so a network a later version adds is on too.
+        assertEquals("", Settings.storeNetworks(Settings.NETWORKS.toSet()))
+        // 0.1.9 and earlier stored every network as the seven they had: still every one.
+        assertEquals(Settings.NETWORKS.toSet(), Settings.networks("onion,clearnet,magnet,i2p,hyphanet,ipfs,nostr"))
+        assertEquals(6, Settings.networks("onion,clearnet,magnet,i2p,hyphanet,ipfs").size)
+    }
+
+    @Test
+    fun offersThePagesNetworksInItsOrder() {
+        // The search page's chips (crates/omnid/src/ui/index.html), from the app module's directory.
+        val page = java.io.File("../../crates/omnid/src/ui/index.html").readText()
+        val chips = Regex("""class="chip net-([a-z0-9]+)"""").findAll(page).map { it.groupValues[1] }.toList()
+        assertEquals(chips, Settings.NETWORKS)
     }
 
     @Test
