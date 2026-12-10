@@ -42,8 +42,10 @@ errors to show the model before it continues.
 
 Before ending a turn in which files changed, run `./.agents/bin/eng evidence fresh --hook`:
 
-- exit 0: a verification record (pass or fail) covers the exact current working tree, or the tree
-  is clean; the agent may finish and must report that record's result;
+- exit 0: a verification record (pass or fail) covers the exact current content, or the tree is
+  clean and HEAD is on a remote (or there is no remote). The agent may finish and must report that
+  record's result. Records are matched by file content (git blob ids), so verifying and then
+  committing still counts; committing unverified work does not;
 - exit 2: no evidence covers the current changes; feed stderr back to the model as the next
   instruction (it says which `eng verify` to run). Running verify always makes the state fresh, so
   this cannot loop unless `eng` itself fails.
@@ -55,20 +57,37 @@ describe a skipped, blocked or failed check as passing.
 
 ## Support today
 
-| Harness | Instructions | Skills | Guard | Edit check | Stop gate |
-| --- | --- | --- | --- | --- | --- |
-| Claude Code | `CLAUDE.md` imports `AGENTS.md` | `.claude/skills` link | `PreToolUse` | `PostToolUse` | `Stop` |
-| Codex CLI | native | native | `PreToolUse` (`.codex/hooks.json`) | — | `Stop` |
-| Gemini CLI | `context.fileName` | native | `BeforeTool` | `AfterTool` | `AfterAgent` |
-| Goose | native `AGENTS.md` support not verified | — | `PreToolUse` (plugin hooks) | — | `Stop` |
-| Antigravity (`agy`) | native | native | no hook API found | — | — |
-| OpenCode | native | `.opencode/skills` link | not yet (plugin API unverified) | — | — |
-| invincible-agent | implement §1–5 | implement §2 | implement §3 | implement §3b | implement §4 |
+| Harness | Instructions | Skills | Guard | Edit check | Stop gate | Live check (2026-12-10) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | `CLAUDE.md` imports `AGENTS.md` | `.claude/skills` link | `PreToolUse` | `PostToolUse` | `Stop` | guard, edit check, stop gate |
+| Codex CLI | native | native | `PreToolUse` (`.codex/hooks.json`) | — | `Stop` | guard, stop gate (0.169) |
+| Gemini CLI | `context.fileName` | native | `BeforeTool` | `AfterTool` | `AfterAgent` | pending login |
+| Goose | native `AGENTS.md` support not verified | — | `PreToolUse` (plugin hooks) | — | `Stop` | not run |
+| Antigravity (`agy`) | native | native | no hook API found | — | — | — |
+| OpenCode | native | `.opencode/skills` link | `permissions` rules (`.opencode/opencode.json`) | — | — | guard rules (2.4.5) |
+| invincible-agent | implement §1–5 | implement §2 | implement §3 | implement §3b | implement §4 | — |
+
+OpenCode 2.x has no plugin hook that can block a tool call, so `eng init --agents opencode` writes the
+guard's rules as declarative `permissions` (`{action, resource, effect}`). A live check against
+OpenCode 2.4.5 on 2026-12-10 found:
+- the shell tool's action is `shell`, and file writes are gated as `edit`;
+- each command in a compound line is checked on its own (`echo hi && git add -A .` was denied);
+- `*` matches any text;
+- the last matching rule wins.
+
+The installer therefore puts the rules last and moves them back there on every rerun. Glob rules are
+coarser than `guard.py`: they miss combined short flags (`-an`), other global options (`git -c k=v ...`) and shell writes
+into the evidence directory. `tests/test_eng.py` checks that the rules and `guard.py` decide the same
+way for the commands both cover.
 
 Live checks (2026-12-10): in real Claude Code sessions run with permissions bypassed, the guard denied
 `git add -A`, the post-edit hook reported a syntax error, and the stop gate sent the agent back to
-run `eng verify` before it could finish. Codex disables project-local configuration, hooks included,
-until the project is trusted (`codex exec --trust`); Gemini CLI restricts untrusted folders (it
+run `eng verify` before it could finish. In Codex CLI 0.169 with gpt-5.6-luna, the guard denied
+`git add -A .` and nothing was staged. The stop gate made the agent run `eng verify --profile fast`
+before it could finish. Codex passes `tool_name: "Bash"` with `tool_input.command`. This needed both
+approvals: project trust (`codex exec --trust`) and hook trust (`/hooks`; the test used
+`--dangerously-bypass-hook-trust`). With project trust alone, Codex skipped the hooks silently and
+ran `git add -A`. Gemini CLI restricts untrusted folders (it
 overrode the approval mode), so trust the folder before relying on its hooks.
 
 Claude Code, Codex and Gemini CLI configurations follow each tool's hook documentation, and Gemini's

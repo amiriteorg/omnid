@@ -87,6 +87,7 @@ def sh(cmd, cwd=None, timeout=None, env=None, shell=False, input_text=None):
             cmd,
             cwd=str(cwd) if cwd else None,
             shell=shell,
+            stdin=subprocess.PIPE if input_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -588,7 +589,7 @@ def detect_commands(root):
         full = full or list(swift)
     if (root / "go.mod").exists():
         go = [
-            {"name": "gofmt", "run": 'test -z "$(gofmt -l .)"', "timeout": 300},
+            {"name": "gofmt", "run": 'out=$(gofmt -l .) && test -z "$out"', "timeout": 300},
             {"name": "go-vet", "run": "go vet ./...", "timeout": 900},
             {"name": "go-test", "run": "go test ./...", "timeout": 900},
         ]
@@ -678,25 +679,16 @@ def allowed(path, patterns):
     return any(fnmatch.fnmatch(path, p) or (p.endswith("/") and path.startswith(p)) for p in patterns)
 
 
-def scan_file(root, path, allow):
+def scan_content(relpath, raw, allow):
+    """Findings for one file's bytes (None means content not scanned, e.g. a symlink)."""
     findings = []
-    relpath = rel(root, path)
     if allowed(relpath, allow):
         return findings
-    name = Path(path).name
-    if name in DENY_NAMES or Path(path).suffix.lower() in DENY_SUFFIXES:
+    name = Path(relpath).name
+    if name in DENY_NAMES or Path(relpath).suffix.lower() in DENY_SUFFIXES:
         findings.append((relpath, 0, "sensitive-file", f"refusing to commit sensitive file name {name}"))
-    p = Path(path)
-    if p.is_symlink() or not p.is_file():
+    if raw is None:
         return findings
-    try:
-        size = p.stat().st_size
-    except OSError:
-        return findings
-    if size > MAX_SCAN_BYTES:
-        findings.append((relpath, 0, "large-file", f"{size} bytes exceeds {MAX_SCAN_BYTES}"))
-        return findings
-    raw = p.read_bytes()
     if b"\0" in raw[:8192]:
         return findings
     text = raw.decode("utf-8", errors="replace")
@@ -711,23 +703,105 @@ def scan_file(root, path, allow):
     return findings
 
 
+def index_entries(root, paths=None):
+    """[(path, mode, blob sha)] from the git index (stage 0 or the first conflict stage), or None
+    when git cannot list it. The index is what a commit records, so it is what the guard scans."""
+    args = ["ls-files", "-s", "-z"] + (["--", *paths] if paths else [])
+    res = git(root, *args, timeout=120)
+    if not res.ok:
+        return None
+    out, seen = [], set()
+    for item in res.out.split("\0"):
+        if "\t" not in item:
+            continue
+        meta, path = item.split("\t", 1)
+        mode, sha, _stage = meta.split()
+        if path not in seen:
+            seen.add(path)
+            out.append((path, mode, sha))
+    return out
+
+
+def read_blobs(root, shas):
+    """{sha: bytes or ('large', size)} via one `git cat-file --batch`; None on any git error."""
+    if not shas:
+        return {}
+    unique = list(dict.fromkeys(shas))
+    check = sh(["git", "-C", str(root), "cat-file", "--batch-check"], timeout=120,
+               env={"GIT_OPTIONAL_LOCKS": "0"}, input_text="\n".join(unique) + "\n")
+    if not check.ok:
+        return None
+    sizes = {}
+    for line in check.out.splitlines():
+        parts = line.split()
+        if len(parts) != 3 or parts[1] != "blob":
+            return None
+        sizes[parts[0]] = int(parts[2])
+    small = [x for x in unique if sizes.get(x, MAX_SCAN_BYTES + 1) <= MAX_SCAN_BYTES]
+    blobs = {x: ("large", sizes[x]) for x in unique if x in sizes and x not in small}
+    if small:
+        proc = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"], input=("\n".join(small) + "\n").encode(),
+                              capture_output=True, timeout=300, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+        if proc.returncode != 0:
+            return None
+        data, pos = proc.stdout, 0
+        for sha in small:
+            nl = data.index(b"\n", pos)
+            header = data[pos:nl].split()
+            if len(header) != 3 or header[0].decode() != sha:
+                return None
+            size = int(header[2])
+            blobs[sha] = data[nl + 1:nl + 1 + size]
+            pos = nl + 1 + size + 1
+    return blobs
+
+
+def scan_index(root, paths, allow):
+    """Findings for these paths as staged, or None when the index cannot be read (fail closed)."""
+    entries = index_entries(root, paths)
+    if entries is None:
+        return None
+    regular = [(p, m, x) for p, m, x in entries if m in ("100644", "100755")]
+    blobs = read_blobs(root, [x for _, _, x in regular])
+    if blobs is None:
+        return None
+    findings = []
+    for path, mode, sha in entries:
+        if mode in ("100644", "100755"):
+            blob = blobs.get(sha)
+            if isinstance(blob, tuple):
+                if not allowed(path, allow):
+                    findings.append((path, 0, "large-file", f"{blob[1]} bytes exceeds {MAX_SCAN_BYTES}"))
+                continue
+            findings += scan_content(path, blob, allow)
+        else:  # symlink (120000) or submodule (160000): the name is checked, nothing is followed
+            findings += scan_content(path, None, allow)
+    return findings, len(entries)
+
+
 def cmd_guard(args):
     root = Path(args.root)
     if not git(root, "rev-parse", "--is-inside-work-tree").ok:
         print("eng guard: not a git repository", file=sys.stderr)
         return 2
     if args.all:
-        paths = [root / f for f in tracked_files(root)]
+        paths = None  # every tracked path, build-like directories included: tracked means committed
     else:
-        res = git(root, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR")
+        # T: a symlink that became a regular file carries new content too.
+        res = git(root, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT")
         if not res.ok:
             print(f"eng guard: {res.err.strip()}", file=sys.stderr)
             return 2
-        paths = [root / f for f in res.out.split("\0") if f]
+        paths = [f for f in res.out.split("\0") if f]
+        if not paths:
+            print("eng guard: clean (0 file(s) checked)")
+            return 0
     allow = load_allowlist(root)
-    findings = []
-    for path in paths:
-        findings += scan_file(root, path, allow)
+    scanned = scan_index(root, paths, allow)
+    if scanned is None:
+        print("eng guard: could not read the git index; refusing to call this clean", file=sys.stderr)
+        return 2
+    findings, count = scanned
     if findings:
         print(f"eng guard: {len(findings)} finding(s)")
         for path, line, rule, message in findings:
@@ -735,7 +809,7 @@ def cmd_guard(args):
             print(f"  {loc}: {rule}: {message}")
         print("Blocked. Add a precise allowlist entry only after review: .agents/config/guard-allow.txt")
         return 1
-    print(f"eng guard: clean ({len(paths)} file(s) checked)")
+    print(f"eng guard: clean ({count} file(s) checked)")
     return 0
 
 
@@ -856,6 +930,7 @@ def impact_data(root, base):
         return {
             "schema": IMPACT_SCHEMA, "base": base, "changed_files": [], "symbols": [],
             "references": [], "likely_tests": [], "contract_surfaces": [], "risks": [], "skills": [],
+            "dependents": [],
             "heuristic": True,
             "caveat": "Symbol and reference discovery is textual. Confirm build-graph and dynamic references before relying on it.",
         }
@@ -893,6 +968,7 @@ def impact_data(root, base):
         "contract_surfaces": contracts,
         "risks": risks,
         "skills": skills_for(files),
+        "dependents": dependents_of(root, files)[:30],
         "heuristic": True,
         "caveat": "Symbol and reference discovery is textual. Confirm build-graph and dynamic references before relying on it.",
     }
@@ -937,6 +1013,10 @@ def cmd_impact(args):
             print(f"  {c}")
     for risk in data["risks"]:
         print(f"risk: {risk}")
+    if data.get("dependents"):
+        print("dependents: (files that use what changed, from the eng map reference graph)")
+        for d in data["dependents"][:15]:
+            print(f"  {d['file']:<48} uses {', '.join(d['uses'])}")
     if data.get("skills"):
         print("skills to load: " + ", ".join(data["skills"]) + "  (.agents/skills/<name>/SKILL.md)")
     print("caveat: textual analysis; confirm before relying on it")
@@ -946,15 +1026,156 @@ def cmd_impact(args):
 # ----------------------------------------------------------------------------- actions
 
 
+# The pin audit reads workflows without a YAML parser (stdlib only), so it accepts exactly one shape,
+# `uses: owner/repo@ref` (key plain, value on the same line, plain or simply quoted), and calls
+# everything else that could carry a reference an error, never clean. After WCKDai/platform's
+# fail-closed audit (LAB-1): quoted or escaped keys, flow mappings, block scalars, values on the next
+# line, anchors/aliases/merge keys, tags and multiple documents all hid unpinned actions from a
+# line-based reader.
+_USES_PLAIN = re.compile(r"""^\s*(?:-\s+)?uses:[ \t]+(["']?)([^"'\s#]+)\1[ \t]*(?:#.*)?$""")
+_QUOTED_KEY = re.compile(r"""(?:^\s*(?:-\s+)*|[{,]\s*)(["'])((?:[^"'\\]|\\.)*)\1\s*:""")
+
+
+def _mentions_uses_key(line, bare):
+    """True when the line has a `uses` mapping key in any spelling: plain, or quoted/escaped as a key."""
+    if re.search(r"(?:^|[\s{,-])uses\s*:", bare):
+        return True
+    for m in _QUOTED_KEY.finditer(line):
+        quote, body = m.group(1), m.group(2)
+        try:
+            key = json.loads('"' + body + '"') if quote == '"' else body.replace("''", "'")
+        except ValueError:
+            key = body
+        if key == "uses":
+            return True
+    return False
+# Tags, anchors and aliases can only begin a node: the value after `key: ` or `- `, or an item in a
+# flow collection. A `!` or `*` inside a plain scalar (GitHub's `${{ !cancelled() }}`) is just text.
+_NODE_PROPERTY = re.compile(r"^(?:!!?[A-Za-z]|&[A-Za-z0-9_-]|\*[A-Za-z0-9_-])")
+_PROPERTY_NAMES = {"!": "tag", "&": "anchor", "*": "alias"}
+
+
+def _node_starts(bare):
+    """The text at each place a YAML node can start on this line (quotes already blanked)."""
+    rest = bare.lstrip()
+    while rest.startswith("- ") or rest == "-":
+        rest = rest[1:].lstrip()
+    key = re.match(r"^[^\s\[\]{},][^:]*?:(?:\s+|$)", rest)
+    value = rest[key.end():] if key else rest
+    starts = [value]
+    if value[:1] in "[{":  # a flow collection: every item and every value inside it starts a node
+        starts += [m.group(1) for m in re.finditer(r"[\[{,:]\s*([^\s,\]}][^,\]}]*)", value)]
+    return starts
+
+
+WORKFLOW_LIMIT = 1_000_000
+
+
+def _strip_quoted(line):
+    """The line with quoted strings and comments blanked, so YAML syntax inside strings is ignored."""
+    out, quote, i = [], None, 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            out.append(" ")
+        elif c in "\"'":
+            quote = c
+            out.append(" ")
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+            break
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def workflow_files(root):
+    """(files, errors): active workflows and installed kit templates. An unreadable directory or a
+    symlinked file is an error, not an empty audit."""
+    files, errors = [], []
+    for rel_dir in (".github/workflows", ".agents/ci"):
+        directory = Path(root) / rel_dir
+        if not directory.exists():
+            continue
+        if directory.is_symlink():
+            errors.append({"workflow": rel_dir, "line": 0, "reason": "workflow directory is a symlink"})
+            continue
+        try:
+            names = sorted(p for p in directory.iterdir() if p.suffix in (".yml", ".yaml"))
+        except OSError as exc:
+            errors.append({"workflow": rel_dir, "line": 0, "reason": f"cannot list: {exc}"})
+            continue
+        for path in names:
+            if path.is_symlink():
+                errors.append({"workflow": rel(root, path), "line": 0, "reason": "workflow file is a symlink"})
+            else:
+                files.append(path)
+    return files, errors
+
+
 def action_refs(root):
+    """(refs, errors) from every workflow; see the comment above for what counts as an error."""
     refs = []
-    for path in sorted((Path(root) / ".github" / "workflows").glob("*.y*ml")):
-        text = read_text(path, limit=1_000_000)
-        for lineno, line in enumerate(text.splitlines(), 1):
-            match = re.match(r"\s*(?:-\s*)?uses:\s*[\"']?([^\"'\s#]+)", line)
+    files, errors = workflow_files(root)
+    for path in files:
+        name = rel(root, path)
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            errors.append({"workflow": name, "line": 0, "reason": f"cannot read: {exc}"})
+            continue
+        if len(raw) > WORKFLOW_LIMIT:
+            errors.append({"workflow": name, "line": 0, "reason": f"larger than {WORKFLOW_LIMIT} bytes"})
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            errors.append({"workflow": name, "line": 0, "reason": "not UTF-8"})
+            continue
+        if not text.strip():
+            errors.append({"workflow": name, "line": 0, "reason": "empty workflow"})
+            continue
+        lines = text.splitlines()
+        block_indent = None  # inside a `|`/`>` block scalar: lines indented deeper are text, not YAML
+        for lineno, line in enumerate(lines, 1):
+            indent = len(line) - len(line.lstrip())
+            if block_indent is not None:
+                if not line.strip() or indent > block_indent:
+                    continue
+                block_indent = None
+            bare = _strip_quoted(line)
+            if re.search(r"(?:^|[\s:-])[|>][0-9+-]*\s*$", bare):
+                block_indent = indent
+                if _mentions_uses_key(line, bare):  # `uses: >-` hides the reference in the block
+                    errors.append({"workflow": name, "line": lineno,
+                                   "reason": "`uses` with a block scalar; write `uses: owner/repo@<sha>` on one line"})
+                continue
+            if lineno > 1 and re.match(r"^---\s*(#.*)?$", line):
+                errors.append({"workflow": name, "line": lineno, "reason": "multiple YAML documents"})
+            if re.match(r"^\s*(?:-\s+)*<<\s*:", bare) or re.search(r"[{,]\s*<<\s*:", bare):
+                errors.append({"workflow": name, "line": lineno,
+                               "reason": "YAML merge key: the audit cannot follow it; write the step out"})
+            for start in _node_starts(bare):
+                prop = _NODE_PROPERTY.match(start)
+                if prop:
+                    what = _PROPERTY_NAMES[prop.group()[0]]
+                    errors.append({"workflow": name, "line": lineno,
+                                   "reason": f"YAML {what}: the audit cannot follow it; write the step out"})
+                    break
+            if not _mentions_uses_key(line, bare) or line.lstrip().startswith("#"):
+                continue
+            match = _USES_PLAIN.match(line)
             if match:
-                refs.append({"workflow": str(path.relative_to(root)), "line": lineno, "ref": match.group(1)})
-    return refs
+                refs.append({"workflow": name, "line": lineno, "ref": match.group(2)})
+            else:
+                errors.append({"workflow": name, "line": lineno,
+                               "reason": "`uses` in a form the audit cannot read; write `uses: owner/repo@<sha>`"})
+    return refs, errors
 
 
 def audit_actions_data(root):
@@ -964,7 +1185,8 @@ def audit_actions_data(root):
         allowed = [line.strip() for line in allow_path.read_text(encoding="utf-8").splitlines()
                    if line.strip() and not line.strip().startswith("#")]
     findings, passed, exceptions = [], [], []
-    for item in action_refs(root):
+    refs, errors = action_refs(root)
+    for item in refs:
         ref = item["ref"]
         if ref.startswith("./"):
             passed.append(item)
@@ -986,7 +1208,7 @@ def audit_actions_data(root):
             passed.append(item)
         else:
             findings.append({**item, "reason": f"action is pinned to a mutable ref {rev!r}, not a 40-hex commit"})
-    return {"schema": "eng-actions/v1", "findings": findings, "passed": len(passed),
+    return {"schema": "eng-actions/v1", "findings": findings, "passed": len(passed), "errors": errors,
             "exceptions": exceptions, "checked": len(passed) + len(findings) + len(exceptions)}
 
 
@@ -1059,20 +1281,24 @@ def cmd_audit_actions(args):
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True))
     else:
+        for e in data["errors"]:
+            print(f"  error {e['workflow']}:{e['line']}: {e['reason']}")
+        if data["errors"]:
+            print(f"eng audit-actions: {len(data['errors'])} error(s); the audit is incomplete, not clean")
         if data["findings"]:
             print(f"eng audit-actions: {len(data['findings'])} unpinned action reference(s)")
             for f in data["findings"]:
                 print(f"  {f['workflow']}:{f['line']}: {f['ref']} — {f['reason']}")
             print("Pin to a full 40-hex commit SHA. Add a reviewed exception to "
                   ".agents/config/actions-allow.txt only when pinning is impossible.")
-        else:
+        elif not data["errors"]:
             print(f"eng audit-actions: clean ({data['passed']} pinned reference(s), "
                   f"{len(data['exceptions'])} reviewed exception(s))")
         if data["exceptions"]:
             print("exceptions:")
             for e in data["exceptions"]:
                 print(f"  {e['workflow']}:{e['line']}: {e['ref']}")
-    return 1 if data["findings"] else 0
+    return 2 if data["errors"] else 1 if data["findings"] else 0
 
 
 # ----------------------------------------------------------------------------- security
@@ -1088,24 +1314,49 @@ def tool_version(name):
 
 
 def make_tracked_tree(root, dest):
-    """Hard-link tracked files into a scan tree, so generated/ignored trees are never scanned."""
+    """Write every tracked file, as staged in the git index, into a scan tree. Returns None, or the
+    reason the tree is incomplete; the caller must then not report a pass. Build-like directories
+    are included when tracked (tracked means committed). Symlinks and submodules are not followed;
+    files over MAX_SCAN_BYTES are left to gitleaks' own size limit. (Hardening from WCKDai/platform,
+    LAB-1: the old tree skipped tracked build paths and silently dropped files it could not copy.)"""
     dest = Path(dest)
     if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    dest.mkdir(parents=True, exist_ok=True)
-    for f in tracked_files(root):
-        src = Path(root) / f
-        if not src.is_file():
-            continue
-        dst = dest / f
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(src, dst)
-        except OSError:
-            try:
-                shutil.copy2(src, dst)
-            except OSError:
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    if not git(root, "rev-parse", "--is-inside-work-tree").ok:
+        # No git (an archive, a synced copy): copy the files the walk finds; any failure is an error.
+        for f in tracked_files(root):
+            src = Path(root) / f
+            if src.is_symlink() or not src.is_file():
                 continue
+            try:
+                (dest / f).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest / f)
+            except OSError as exc:
+                return f"could not copy {f}: {exc}"
+        return None
+    entries = index_entries(root)
+    if entries is None:
+        return "could not list the git index"
+    regular = [(p, x) for p, m, x in entries if m in ("100644", "100755")]
+    blobs = read_blobs(root, [x for _, x in regular])
+    if blobs is None:
+        return "could not read blobs from the git index"
+    for path, sha in regular:
+        blob = blobs.get(sha)
+        if isinstance(blob, tuple):
+            continue
+        if blob is None:
+            return f"missing blob for {path}"
+        target = (dest / path).resolve()
+        if dest.resolve() not in target.parents:
+            return f"unsafe path {path}"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob)
+        except OSError as exc:
+            return f"could not write {path}: {exc}"
+    return None
 
 
 def run_scanner(root, cfg, name, outdir):
@@ -1128,14 +1379,28 @@ def run_scanner(root, cfg, name, outdir):
                     "--report-path", str(outfile), "--redact", "--exit-code", "1",
                     "--no-banner", "--max-target-megabytes", "2"]
         else:
-            tree = Path(outdir) / "gitleaks-tree"
-            make_tracked_tree(root, tree)
+            # The scan copy lives outside the evidence directory and is always removed: evidence is
+            # uploaded as a CI artifact, and a copy of the sources would publish any secret it holds.
+            tree = Path(tempfile.mkdtemp(prefix="eng-gitleaks-")) / "tree"
+            try:
+                problem = make_tracked_tree(root, tree)
+            except OSError as exc:
+                problem = f"could not build the scan tree: {exc}"
+            if problem:
+                shutil.rmtree(tree.parent, ignore_errors=True)
+                result["status"] = "error"
+                result["reason"] = problem
+                return result
             args = [exe, "dir", str(tree), "--report-format", "json",
                     "--report-path", str(outfile), "--redact", "--exit-code", "1",
                     "--no-banner", "--max-target-megabytes", "2"]
         if cfg_path.exists():
             args += ["--config", str(cfg_path)]
-        res = sh(args, cwd=root, timeout=c.get("timeout", 600), env=env)
+        try:
+            res = sh(args, cwd=root, timeout=c.get("timeout", 600), env=env)
+        finally:
+            if not history:
+                shutil.rmtree(tree.parent, ignore_errors=True)
         result["exit_code"] = res.code
         result["duration_s"] = round(res.dur, 2)
         logfile.write_text(redact_secrets(res.out + res.err), encoding="utf-8")
@@ -1144,6 +1409,12 @@ def run_scanner(root, cfg, name, outdir):
             try:
                 data = json.loads(outfile.read_text(encoding="utf-8") or "[]")
                 result["findings"] = len(data) if isinstance(data, list) else None
+                if not history and isinstance(data, list):  # report repository paths, not the deleted copy
+                    prefix = str(tree) + os.sep
+                    for item in data:
+                        if isinstance(item, dict) and str(item.get("File", "")).startswith(prefix):
+                            item["File"] = item["File"][len(prefix):]
+                    outfile.write_text(json.dumps(data, indent=2), encoding="utf-8")
             except json.JSONDecodeError:
                 result["findings"] = None
         if res.timed_out:
@@ -1324,11 +1595,17 @@ def git_snapshot(root):
     if not info.get("present"):
         return info
     diff = git(root, "diff", "HEAD", timeout=60)
+    status = git(root, "status", "--porcelain", "-z", "--untracked-files=no", timeout=60)
     untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
     untracked_files = [f for f in untracked.out.split("\0") if f] if untracked.ok else []
     untracked_files = [f for f in untracked_files if not f.startswith(KIT_RUNTIME_PREFIXES)]
     info["diff_sha256"] = sha256_bytes(diff.out.encode("utf-8", errors="replace"))
-    info["changed"] = bool(diff.out.strip()) or bool(untracked_files)
+    # A git command that failed is not evidence of a clean tree (an external diff tool exiting 128
+    # printed nothing): unknown counts as changed. Dirtiness comes from machine-readable status.
+    info["changed"] = (not (diff.ok and status.ok and untracked.ok)) or bool(status.out.strip()) \
+        or bool(diff.out.strip()) or bool(untracked_files)
+    if not (diff.ok and status.ok and untracked.ok):
+        info["snapshot_error"] = True
     info["untracked_count"] = len(untracked_files)
     info["untracked_sha256"] = hash_obj(sorted(untracked_files))
     # Names alone miss an edit to a new file; hash contents too (additive field, absent in old records).
@@ -1337,7 +1614,59 @@ def git_snapshot(root):
         path = Path(root) / name
         contents.append([name, sha256_file(path) if path.is_file() else None])
     info["untracked_content_sha256"] = hash_obj(contents)
+    info["content_sha256"] = content_sha256(root, untracked_files)
     return info
+
+
+def content_sha256(root, untracked_files):
+    """A hash of every file's git blob id. The same bytes give the same value whether they are committed,
+    staged or only in the working tree, so evidence taken before a commit still covers the commit.
+    None when it cannot be computed (the older state keys still apply)."""
+    import hashlib
+    listed = git(root, "ls-files", "-s", "-z")
+    changed = git(root, "diff", "--name-only", "-z")
+    if not (listed.ok and changed.ok):
+        return None
+    # Identity per file: git mode + blob id of the raw bytes (no clean/eol filters), so a mode change
+    # or a CRLF rewrite of verified bytes is a different state (review of WCKDai/polycore#65).
+    blobs = {}
+    for item in listed.out.split("\0"):
+        if "\t" in item:
+            meta, path = item.split("\t", 1)
+            mode, sha = meta.split()[0], meta.split()[1]
+            blobs[path] = f"{mode}:{sha}"
+    to_hash = []
+    for path in [p for p in changed.out.split("\0") if p] + list(untracked_files):
+        full = Path(root) / path
+        if full.is_symlink():
+            target = os.readlink(full).encode()
+            blobs[path] = "120000:" + hashlib.sha1(b"blob %d\0" % len(target) + target).hexdigest()
+        elif full.is_file():
+            if "\n" in path:
+                return None
+            to_hash.append(path)
+        else:
+            blobs.pop(path, None)
+    if to_hash:
+        res = sh(["git", "-C", str(root), "hash-object", "--no-filters", "--stdin-paths"], timeout=120,
+                 env={"GIT_OPTIONAL_LOCKS": "0"}, input_text="\n".join(to_hash) + "\n")
+        ids = res.out.split()
+        if not res.ok or len(ids) != len(to_hash):
+            return None
+        for path, blob_id in zip(to_hash, ids):
+            mode = "100755" if os.access(Path(root) / path, os.X_OK) else "100644"
+            blobs[path] = f"{mode}:{blob_id}"
+    return hash_obj(sorted(blobs.items()))
+
+
+def unpushed_commits(root):
+    """How many commits HEAD has that no remote-tracking branch contains; 0 when there are no remotes
+    (nothing to compare against) or HEAD is shared."""
+    remotes = git(root, "remote")
+    if not remotes.ok or not remotes.out.strip():
+        return 0
+    res = git(root, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    return int(res.out.strip()) if res.ok and res.out.strip().isdigit() else 0
 
 
 STATE_KEYS = ("head", "diff_sha256", "untracked_sha256", "untracked_content_sha256")
@@ -1366,10 +1695,54 @@ def _records_in(root, index):
     return out
 
 
+def release_evidence(root, head_sha, explicit_id=None):
+    """The newest record that can vouch for a release of HEAD, or None. It must be intact (content
+    hash and index hash agree), have the eng-evidence/v1 schema, live inside an evidence directory,
+    be a passing full run of exactly HEAD, and have run on a clean tree from start to finish: a record
+    of uncommitted bytes says nothing about the commit. (Hardening from WCKDai/platform, LAB-1.)"""
+    if explicit_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", explicit_id):
+        return None
+    for directory in evidence_dirs(root):
+        index = directory / "index.jsonl"
+        if not index.exists():
+            continue
+        base = directory.resolve()
+        for line in reversed(index.read_text(encoding="utf-8").splitlines()):
+            try:
+                entry = json.loads(line)
+                path = (Path(root) / entry["file"]).resolve()
+                if base not in path.parents:
+                    continue
+                if explicit_id is not None and (entry.get("id") != explicit_id or path.name != f"{explicit_id}.json"):
+                    continue
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, KeyError, OSError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            claimed = data.pop("sha256", None)
+            if not claimed or claimed != hash_obj(data) or claimed != entry.get("sha256"):
+                continue
+            data["sha256"] = claimed
+            before, after = data.get("git_before") or {}, data.get("git") or {}
+            if (data.get("schema") == EVIDENCE_SCHEMA and data.get("profile") == "full"
+                    and (data.get("verdict") or {}).get("status") == "pass"
+                    and after.get("head") == head_sha and before.get("head") == head_sha
+                    and after.get("changed") is False and before.get("changed") is False):
+                return data
+    return None
+
+
 def evidence_for_state(root, snapshot):
     """The newest intact record whose final git state equals `snapshot`, whatever its verdict."""
     for record in evidence_records(root):
         state = record.get("git") or {}
+        if state.get("content_sha256") and snapshot.get("content_sha256"):
+            # Both have the content identity (mode + raw bytes): it alone decides. The older keys
+            # below ignore file modes, so they only judge records written before it existed.
+            if state["content_sha256"] == snapshot["content_sha256"]:
+                return record
+            continue
         if all(state.get(k) == snapshot.get(k) for k in STATE_KEYS if k != "untracked_content_sha256") \
                 and state.get("untracked_content_sha256") in (None, snapshot.get("untracked_content_sha256")) \
                 and "untracked_content_sha256" in state:
@@ -1454,14 +1827,93 @@ def write_evidence(root, record, logdir):
     return path, body["sha256"]
 
 
+# Signed evidence (after git's SSH commit signing): `ssh-keygen -Y sign` over the record file, in the
+# "eng-evidence" namespace, checked against a git-style allowed-signers file. Hash chaining catches
+# edits; a signature also ties a record to a key, so rewriting the whole chain needs that key.
+SIG_NAMESPACE = "eng-evidence"
+
+
+def signing_key(root, explicit=None):
+    """The key to sign with: --key, then engineering.json evidence.signing_key, then git's SSH
+    user.signingkey. Returns a path string or None."""
+    if explicit:
+        return os.path.expanduser(explicit)
+    cfg, _ = load_config(root)
+    key = ((cfg or {}).get("evidence") or {}).get("signing_key")
+    if key:
+        return os.path.expanduser(key)
+    fmt = git(root, "config", "--get", "gpg.format")
+    key = git(root, "config", "--get", "user.signingkey")
+    if fmt.ok and fmt.out.strip() == "ssh" and key.ok and key.out.strip():
+        value = key.out.strip()
+        return None if value.startswith("key::") else os.path.expanduser(value)
+    return None
+
+
+def sign_record(path, key):
+    """Write <record>.sig; returns (ok, message)."""
+    if not shutil.which("ssh-keygen"):
+        return False, "ssh-keygen is not installed"
+    sig = Path(str(path) + ".sig")
+    if sig.exists():
+        sig.unlink()
+    res = sh(["ssh-keygen", "-Y", "sign", "-q", "-f", key, "-n", SIG_NAMESPACE, str(path)], timeout=60)
+    if not res.ok or not sig.exists():
+        return False, f"ssh-keygen could not sign: {tail(res.err or res.out, 3, 300)}"
+    return True, str(sig)
+
+
+def check_signature(path, allowed):
+    """None when the record's signature verifies against `allowed`, else the problem."""
+    sig = Path(str(path) + ".sig")
+    if not sig.exists():
+        return "unsigned"
+    found = sh(["ssh-keygen", "-Y", "find-principals", "-s", str(sig), "-f", str(allowed)], timeout=60)
+    principal = found.out.strip().splitlines()[0] if found.ok and found.out.strip() else None
+    if not principal:
+        return "signed by a key not in the allowed signers"
+    with open(path, "rb") as fh:
+        res = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", principal,
+                              "-n", SIG_NAMESPACE, "-s", str(sig)], stdin=fh, capture_output=True, text=True, timeout=60)
+    return None if res.returncode == 0 else "bad signature"
+
+
 def cmd_evidence(args):
     root = Path(args.root)
+    if args.action == "sign":
+        key = signing_key(root, args.key)
+        if not key:
+            print("eng evidence: no signing key. Pass --key, set evidence.signing_key in engineering.json, "
+                  "or configure git SSH signing (gpg.format=ssh, user.signingkey)", file=sys.stderr)
+            return 2
+        index = evidence_dir(root) / "index.jsonl"
+        lines = [json.loads(l) for l in index.read_text(encoding="utf-8").splitlines() if l.strip()] if index.exists() else []
+        if not lines:
+            print("eng evidence: no evidence to sign", file=sys.stderr)
+            return 1
+        if args.id and not re.fullmatch(r"[A-Za-z0-9._-]+", args.id):
+            print("eng evidence: invalid record id", file=sys.stderr)
+            return 2
+        entry = next((e for e in lines if e["id"] == args.id), None) if args.id else lines[-1]
+        if not entry:
+            print(f"eng evidence: no such record {args.id}", file=sys.stderr)
+            return 1
+        ok, message = sign_record(root / entry["file"], key)
+        print(f"eng evidence: signed {entry['id']} -> {rel(root, Path(message))}" if ok else f"eng evidence: {message}",
+              file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     if args.action == "verify":
         indexes = [d / "index.jsonl" for d in evidence_dirs(root)]
         if not indexes:
             print("eng evidence: no evidence index")
             return 1
-        failures, total = [], 0
+        failures, total, signed, unsigned = [], 0, 0, 0
+        if args.allowed_signers and not shutil.which("ssh-keygen"):
+            print("eng evidence: --allowed-signers needs ssh-keygen", file=sys.stderr)
+            return 2
+        if args.allowed_signers and not Path(args.allowed_signers).is_file():
+            print(f"eng evidence: no allowed-signers file at {args.allowed_signers}", file=sys.stderr)
+            return 2
         for index in indexes:
             try:
                 entries = [json.loads(l) for l in index.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -1488,13 +1940,24 @@ def cmd_evidence(args):
                 if entry.get("prev_sha256") != prev:
                     failures.append(f"{entry['id']}: broken chain link")
                 prev = claimed
+                if args.allowed_signers:
+                    problem = check_signature(path, args.allowed_signers)
+                    if problem == "unsigned":
+                        unsigned += 1
+                        if args.require_signed:
+                            failures.append(f"{entry['id']}: unsigned")
+                    elif problem:
+                        failures.append(f"{entry['id']}: {problem}")
+                    else:
+                        signed += 1
         if failures:
             print("eng evidence: FAILED")
             for f in failures:
                 print(f"  {f}")
             return 1
         where = ", ".join(rel(root, i.parent) for i in indexes)
-        print(f"eng evidence: ok ({total} record(s) in {where})")
+        sigs = f"; {signed} signed, {unsigned} unsigned" if args.allowed_signers else ""
+        print(f"eng evidence: ok ({total} record(s) in {where}{sigs})")
         return 0
     if args.action == "fresh":
         snap = git_snapshot(root)
@@ -1502,19 +1965,28 @@ def cmd_evidence(args):
             print("eng evidence: not a git repository; freshness cannot be checked", file=sys.stderr)
             return 2 if args.hook else 1
         dirty = bool(snap.get("changed"))
-        if not dirty and not args.require_head:
-            print("eng evidence: fresh (clean working tree)")
+        local = 0 if dirty or args.require_head else unpushed_commits(root)
+        if not dirty and not args.require_head and not local:
+            print("eng evidence: fresh (clean working tree, HEAD is on a remote or there is no remote)")
             return 0
         record = evidence_for_state(root, snap)
         if record:
             verdict = (record.get("verdict") or {}).get("status")
             print(f"eng evidence: fresh — {record['id']} ({record.get('profile')}, {verdict}) matches the current state")
             return 0
-        what = "uncommitted changes" if dirty else f"HEAD {str(snap.get('head'))[:12]}"
+        what = ("uncommitted changes" if dirty else
+                f"{local} local commit(s) not on any remote (HEAD {str(snap.get('head'))[:12]})" if local else
+                f"HEAD {str(snap.get('head'))[:12]}")
         reason = (f"No evidence covers the current {what}. Run ./.agents/bin/eng verify --profile fast "
                   "(--profile full for shared interfaces, security, persistence, CI or releases) and report "
                   "its result, pass or fail, before finishing.")
         if args.hook:
+            if not any(_writable(Path(root) / d) for d in (EVIDENCE_DIR, EVIDENCE_FALLBACK)):
+                # verify cannot record anything here (full disk, read-only checkout): blocking again
+                # would loop until a person interrupts. Let the agent finish, and say why.
+                print("eng evidence: stale, and evidence cannot be written here (disk full or read-only). "
+                      "Not blocking: report the work as unverified.", file=sys.stderr)
+                return 0
             print(reason, file=sys.stderr)
             return 2
         print(f"eng evidence: stale — {reason}")
@@ -1553,9 +2025,14 @@ def run_command(root, spec, logdir, index):
     res = sh(str(spec["run"]), cwd=root, timeout=timeout, shell=True,
              env={"ENG_PROFILE": os.environ.get("ENG_PROFILE", ""), "CI": os.environ.get("CI", "")})
     output = redact_secrets(res.out + ("\n" + res.err if res.err else ""))
-    logfile.write_text(output, encoding="utf-8")
+    log_error = None
+    try:
+        logfile.write_text(output, encoding="utf-8")
+    except OSError as exc:  # a full disk or read-only directory must not hide the command's result
+        log_error = f"{type(exc).__name__}: {exc}"
     status = "pass" if res.ok else ("timeout" if res.timed_out else "fail")
-    return {
+    extra = {"log_error": log_error} if log_error else {}
+    return {**extra,
         "name": spec.get("name", name),
         "run": spec["run"],
         "required": bool(spec.get("required", True)),
@@ -1621,6 +2098,11 @@ def cmd_verify(args):
                     unverified.append(f"optional security:{res['tool']} {res['status']}: {res['reason']}")
             elif res["status"] == "skipped":
                 unverified.append(f"security:{res['tool']} skipped: {res['reason']}")
+    if args.profile == "full" and args.skip_security:
+        # A full run vouches for security; skipping it cannot produce a pass a release could use.
+        # (Hardening from WCKDai/platform, LAB-1.)
+        blocked = True
+        unverified.append("full-profile security checks were skipped")
     if args.changed:
         impact = impact_data(root, args.base or "HEAD")
         if impact and "error" in impact:
@@ -1663,7 +2145,21 @@ def cmd_verify(args):
             "unverified": list(dict.fromkeys(unverified)),
         },
     }
-    path, digest = write_evidence(root, record, logdir)
+    try:
+        path, digest = write_evidence(root, record, logdir)
+        configured_key = (cfg.get("evidence") or {}).get("signing_key")
+        if configured_key:
+            signed_ok, message = sign_record(path, os.path.expanduser(configured_key))
+            if not signed_ok:
+                unverified.append(f"evidence signature: {message}")
+    except OSError as exc:
+        # The checks ran, but nothing can vouch for them: report the results, call the run blocked.
+        print(f"eng verify: checks finished with {status.upper()}, but the evidence record could not be "
+              f"written ({type(exc).__name__}: {exc}). Treat this run as unverified; free space or fix "
+              f"permissions and run it again.", file=sys.stderr)
+        for item in commands:
+            print(f"  {item['status']:<8} {item['name']}", file=sys.stderr)
+        return 2
     print(f"eng verify: {status.upper()} (exit {code})")
     if unverified:
         print("unverified:")
@@ -1706,6 +2202,7 @@ def cmd_artifact(args):
 
 
 def release_check_data(root, args):
+    release_cfg = ((load_config(root)[0] or {}).get("release") or {})
     checks = []
     def check(name, ok, detail):
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -1736,36 +2233,7 @@ def release_check_data(root, args):
         else:
             check("rollback plan", False, "pass --rollback <file>")
 
-    evidence = None
-    if args.evidence:
-        candidate = evidence_dir(root) / f"{args.evidence}.json"
-        if candidate.exists():
-            try:
-                evidence = json.loads(candidate.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                evidence = None
-            if evidence and (evidence.get("git", {}).get("head") != head_sha
-                             or evidence.get("profile") != "full"
-                             or evidence.get("verdict", {}).get("status") != "pass"):
-                evidence = None
-    else:
-        index = evidence_dir(root) / "index.jsonl"
-        if index.exists():
-            for line in reversed([l for l in index.read_text(encoding="utf-8").splitlines() if l.strip()]):
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                candidate = root / entry["file"]
-                if not candidate.exists():
-                    continue
-                try:
-                    data = json.loads(candidate.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    continue
-                if data.get("schema") == EVIDENCE_SCHEMA and data.get("git", {}).get("head") == head_sha and data.get("profile") == "full" and data.get("verdict", {}).get("status") == "pass":
-                    evidence = data
-                    break
+    evidence = release_evidence(root, head_sha, args.evidence)
     check("passing full evidence for HEAD", evidence is not None,
           evidence.get("id") if evidence else "run eng verify --profile full on this commit")
 
@@ -1787,16 +2255,18 @@ def release_check_data(root, args):
             performance = perf_compare(args.performance_baseline, args.performance_current, args.max_regression)
             checks.append({"name": "performance comparison", "ok": performance["verdict"] == "pass",
                            "detail": f"{len(performance['metrics'])} metric(s), max regression {args.max_regression}%"})
-    elif args.require_performance:
+    elif args.require_performance or release_cfg.get("require_performance"):
+        # engineering.json `release.require_performance: true` is the repository's policy; a caller
+        # that omits the measurements cannot skip it (review of WCKDai/polycore#65).
         checks.append({"name": "performance comparison", "ok": False,
-                       "detail": "required but no baseline/current supplied"})
+                       "detail": "required (flag or engineering.json release.require_performance) but no baseline/current supplied"})
 
     for label, value in (("sbom", args.sbom), ("signature", args.signature), ("provenance", args.provenance)):
         if value:
             p = Path(value)
             checks.append({"name": label, "ok": p.is_file() and p.stat().st_size > 0,
                            "detail": f"{value} sha256:{(sha256_file(p) or '')[:16]}" if p.exists() else f"{value} missing"})
-    if not any(c["name"] == "sbom" for c in checks) and args.require_sbom:
+    if not any(c["name"] == "sbom" for c in checks) and (args.require_sbom or release_cfg.get("require_sbom")):
         checks.append({"name": "sbom", "ok": False, "detail": "required but no --sbom supplied"})
 
     verdict = "pass" if checks and all(c["ok"] for c in checks) else "fail"
@@ -1955,22 +2425,29 @@ def cmd_provenance(args):
         print("eng provenance: not an in-toto v1 statement with a SLSA v1 predicate")
         return 1
     subjects = {s.get("name"): (s.get("digest") or {}).get("sha256") for s in statement.get("subject") or []}
+    # Subjects are named by their build path (dist/x.tar.gz); a downloaded copy lives elsewhere. The
+    # digest is what matters: a file passes when its sha256 is a subject's, whatever its path.
+    by_base = {Path(name).name: digest for name, digest in subjects.items() if name}
     failures = []
     for artifact in args.artifacts:
         p = Path(artifact)
         p = p if p.is_absolute() else root / p
-        want = subjects.get(artifact) or subjects.get(Path(artifact).name)
-        if want is None:
-            failures.append(f"{artifact}: not a subject of this statement")
-        elif not p.is_file():
+        if not p.is_file():
             failures.append(f"{artifact}: missing")
-        elif sha256_file(p) != want:
+            continue
+        digest = sha256_file(p)
+        if digest in subjects.values():
+            continue
+        if artifact in subjects or p.name in by_base:
             failures.append(f"{artifact}: sha256 does not match the statement")
+        else:
+            failures.append(f"{artifact}: not a subject of this statement")
     for f in failures:
         print(f"eng provenance: {f}")
     if failures:
         return 1
-    commit = statement["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"].get("gitCommit", "?")
+    deps = ((statement.get("predicate") or {}).get("buildDefinition") or {}).get("resolvedDependencies") or [{}]
+    commit = str(((deps[0] or {}).get("digest") or {}).get("gitCommit", "?"))
     print(f"eng provenance: ok — {len(args.artifacts)} artifact(s) match; built from commit {commit[:12]}. "
           "Digests checked; the statement's signature is not (verify it with cosign).")
     return 0
@@ -2131,6 +2608,230 @@ def cmd_worktree(args):
     return 2
 
 
+# ----------------------------------------------------------------------------- mutate
+
+# Mutation testing (after mutmut and Stryker): change the code in small, plausible ways and check
+# that the tests fail. A surviving mutant is behavior no test pins down. Python uses stdlib `ast`; the
+# C family uses the lexer below. Every mutant runs in a scratch copy, so the working tree is never
+# touched.
+_CMP_SWAP = {"Lt": "LtE", "LtE": "Lt", "Gt": "GtE", "GtE": "Gt", "Eq": "NotEq", "NotEq": "Eq",
+             "Is": "IsNot", "IsNot": "Is", "In": "NotIn", "NotIn": "In"}
+_BIN_SWAP = {"Add": "Sub", "Sub": "Add", "Mult": "Div", "Div": "Mult", "FloorDiv": "Mult", "Mod": "Mult"}
+
+
+def mutation_sites(tree):
+    """[(node, kind, description)] in source order."""
+    import ast
+    sites = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            for i, op in enumerate(node.ops):
+                name = type(op).__name__
+                if name in _CMP_SWAP:
+                    sites.append((node, ("cmp", i), f"{name} -> {_CMP_SWAP[name]}"))
+        elif isinstance(node, ast.BinOp) and type(node.op).__name__ in _BIN_SWAP:
+            name = type(node.op).__name__
+            sites.append((node, ("bin",), f"{name} -> {_BIN_SWAP[name]}"))
+        elif isinstance(node, ast.BoolOp):
+            sites.append((node, ("bool",), "and <-> or"))
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            sites.append((node, ("not",), "drop not"))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            sites.append((node, ("const",), f"{node.value} -> {not node.value}"))
+        elif isinstance(node, ast.Constant) and type(node.value) is int:
+            sites.append((node, ("int",), f"{node.value} -> {node.value + 1}"))
+    return sorted(sites, key=lambda s: (getattr(s[0], "lineno", 0), getattr(s[0], "col_offset", 0), s[2]))
+
+
+def mutated_source(text, index):
+    """Source with the index-th mutation applied, plus (line, description)."""
+    import ast
+    tree = ast.parse(text)
+    node, kind, desc = mutation_sites(tree)[index]
+    if kind[0] == "cmp":
+        node.ops[kind[1]] = getattr(ast, _CMP_SWAP[type(node.ops[kind[1]]).__name__])()
+    elif kind[0] == "bin":
+        node.op = getattr(ast, _BIN_SWAP[type(node.op).__name__])()
+    elif kind[0] == "bool":
+        node.op = ast.Or() if isinstance(node.op, ast.And) else ast.And()
+    elif kind[0] == "const":
+        node.value = not node.value
+    elif kind[0] == "int":
+        node.value = node.value + 1
+    if kind[0] == "not":  # `not x` becomes `x`, replaced through its parent
+        class Drop(ast.NodeTransformer):
+            def visit_UnaryOp(self, n):
+                self.generic_visit(n)
+                return n.operand if n is node else n
+        tree = Drop().visit(tree)
+    return ast.unparse(ast.fix_missing_locations(tree)) + "\n", (getattr(node, "lineno", 0), desc)
+
+
+# C-family languages (JS/TS, Go, Rust, Swift, Kotlin, Java, C#, C/C++) have no parser in the stdlib,
+# so mutations are found by a small lexer: strings, comments and template literals are masked out,
+# then operators are matched in the code that remains. `<`, `>`, `+` and `-` count only when spaced on
+# both sides, which keeps generics (`Vec<u8>`), arrows and unary minus out. Mutants that fail to
+# compile count as killed: they inflate the score slightly but never report a false survivor.
+C_FAMILY = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".rs", ".swift", ".kt",
+            ".kts", ".java", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".dart", ".scala"}
+_C_SWAP = {"===": "!==", "!==": "===", "==": "!=", "!=": "==", "<=": "<", ">=": ">", "<": "<=",
+           ">": ">=", "&&": "||", "||": "&&", "+": "-", "-": "+", "true": "false", "false": "true"}
+_C_TOKEN = re.compile(r"(?<![<>=!])(?:===|!==|==|!=|<=|>=)(?!=)|&&|\|\||(?<=\s)[<>+-](?=\s)"
+                      r"|\btrue\b|\bfalse\b|\b\d+\b")
+
+
+def code_mask(text, suffix):
+    """A bool per character: True where it is code, False inside strings and comments."""
+    mask = [True] * len(text)
+    i, n = 0, len(text)
+    rust = suffix == ".rs"
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            mask[k] = False
+
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif two == "/*":
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif text.startswith('"""', i):
+            j = text.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+            blank(i, j)
+            i = j
+        elif rust and re.match(r'r#*"', text[i:i + 8]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = re.match(r'r(#*)"', text[i:]).group(1)
+            end = '"' + hashes
+            j = text.find(end, i + 2 + len(hashes))
+            j = n if j < 0 else j + len(end)
+            blank(i, j)
+            i = j
+        elif c in "\"`" or (c == "'" and not rust):
+            j = i + 1
+            while j < n and text[j] != c:
+                if text[j] == "\\":
+                    j += 1
+                elif text[j] == "\n" and c != "`":
+                    break
+                j += 1
+            blank(i, j + 1)
+            i = j + 1
+        elif c == "'" and rust:
+            m = re.match(r"'(?:\\.[^']{0,8}|[^'\\])'", text[i:])
+            if m:  # a char literal; otherwise it is a lifetime and stays code
+                blank(i, i + m.end())
+                i += m.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return mask
+
+
+def c_mutation_sites(text, suffix):
+    """[(start, end, replacement, line, description)] in source order."""
+    mask = code_mask(text, suffix)
+    sites = []
+    for m in _C_TOKEN.finditer(text):
+        a, b = m.span()
+        if not all(mask[a:b]):
+            continue
+        tok = m.group()
+        new = str(int(tok) + 1) if tok.isdigit() else _C_SWAP[tok]
+        sites.append((a, b, new, text.count("\n", 0, a) + 1, f"{tok} -> {new}"))
+    return sites
+
+
+def cmd_mutate(args):
+    import ast
+    root = Path(args.root).resolve()
+    target = (root / args.file).resolve()
+    try:
+        relpath = target.relative_to(root).as_posix()
+    except ValueError:
+        print("eng mutate: the file must be inside the repository", file=sys.stderr)
+        return 2
+    if not target.is_file() or (target.suffix != ".py" and target.suffix not in C_FAMILY):
+        print("eng mutate: give an existing Python, JS/TS, Go, Rust, Swift, Kotlin, Java, C# or C/C++ file",
+              file=sys.stderr)
+        return 2
+    source = target.read_text(encoding="utf-8")
+    if target.suffix == ".py":
+        try:
+            sites = mutation_sites(ast.parse(source))
+        except SyntaxError as exc:
+            print(f"eng mutate: {relpath} does not parse: {exc}", file=sys.stderr)
+            return 2
+
+        def mutant(i):
+            return mutated_source(source, i)
+    else:
+        sites = c_mutation_sites(source, target.suffix)
+
+        def mutant(i):
+            a, b, new, line, desc = sites[i]
+            return source[:a] + new + source[b:], (line, desc)
+    scratch = Path(tempfile.mkdtemp(prefix="eng-mutate-"))
+    try:
+        for f in tracked_files(root, include_untracked=True):
+            src = root / f
+            if src.is_file():
+                dst = scratch / f
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        base = sh(args.test, cwd=scratch, timeout=args.timeout, shell=True)
+        if not base.ok:
+            print(f"eng mutate: the tests fail on the unmodified code (baseline exit {base.code}); fix them first")
+            print(tail(base.out + base.err, 15, 2000))
+            return 2
+        killed, survivors, invalid = 0, [], []
+        for i in range(min(len(sites), args.limit)):
+            text, (line, desc) = mutant(i)
+            (scratch / relpath).write_text(text, encoding="utf-8")
+            if args.build:
+                # A mutant that does not build was never tested: invalid, not killed.
+                built = sh(args.build, cwd=scratch, timeout=args.timeout, shell=True)
+                if not built.ok:
+                    invalid.append({"line": line, "mutation": desc})
+                    continue
+            res = sh(args.test, cwd=scratch, timeout=args.timeout, shell=True)
+            if res.ok:
+                survivors.append({"line": line, "mutation": desc})
+            elif res.timed_out:
+                invalid.append({"line": line, "mutation": desc, "reason": "timeout"})
+            else:
+                killed += 1
+        (scratch / relpath).write_text(source, encoding="utf-8")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    tried = min(len(sites), args.limit)
+    scored = killed + len(survivors)
+    data = {"schema": "eng-mutate/v1", "file": relpath, "mutants": tried, "available": len(sites),
+            "killed": killed, "survived": len(survivors), "survivors": survivors,
+            "invalid": len(invalid), "invalid_mutants": invalid,
+            "score": round(killed / scored, 3) if scored else None}
+    if args.json:
+        print(json.dumps(data, indent=2, sort_keys=True))
+    else:
+        print(f"eng mutate: {relpath}: {killed}/{scored} mutants killed"
+              + (f", {len(invalid)} invalid (did not build or timed out; not counted)" if invalid else "")
+              + (f" ({len(sites) - tried} not tried; raise --limit)" if len(sites) > tried else ""))
+        for m in survivors:
+            print(f"  survived  line {m['line']:<5} {m['mutation']}")
+        if survivors:
+            print("Each survivor is a change no test notices: add a test that fails on it, or explain why it is equivalent.")
+    return 1 if survivors else 0
+
+
 # ----------------------------------------------------------------------------- task
 
 # Spec-to-verification traceability (after GitHub spec-kit's specify → plan → tasks → converge):
@@ -2220,8 +2921,11 @@ def file_definitions(path, text):
     defs = []
     if path.suffix == ".py":
         import ast
+        import warnings
         try:
-            tree = ast.parse(text)
+            with warnings.catch_warnings():  # another repository's deprecated escapes are not ours to print
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(text)
         except SyntaxError:
             return defs
         lines = text.splitlines()
@@ -2263,7 +2967,91 @@ def pagerank(nodes, edges, personal=None, damping=0.85, rounds=50):
     return rank
 
 
-def map_data(root, focus=None):
+MAP_AUX = re.compile(r"(^|/)(tests?|spec|fixtures?|evals?|examples?|vendor|third_party|scripts|bench(marks?)?|assets|tools|docs)(/|$)"
+                     r"|(^|/)test_[^/]*$|_tests?\.[a-z]+$|\.(test|spec)\.[a-z]+$")
+
+
+def rust_crates(root, files):
+    """{file: (crate, {crates it may use})} for Rust files, from the nearest Cargo.toml with a [package].
+    A file outside any package is absent (no restriction applies to it). Without tomllib (Python
+    before 3.11) there are no crate boundaries, and impact analysis carries on without them."""
+    try:
+        import tomllib
+    except ImportError:
+        return {}
+    manifests, out = {}, {}
+
+    def manifest_for(directory):
+        if directory in manifests:
+            return manifests[directory]
+        path = Path(root) / directory / "Cargo.toml"
+        found = None
+        if path.is_file():
+            try:
+                data = tomllib.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            name = (data.get("package") or {}).get("name")
+            if name:
+                deps = set()
+                for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for key, spec in (data.get(table) or {}).items():
+                        deps.add(key.replace("-", "_"))
+                        if isinstance(spec, dict) and spec.get("package"):
+                            deps.add(str(spec["package"]).replace("-", "_"))
+                found = (name.replace("-", "_"), deps)
+        if found is None and directory not in ("", "."):
+            found = manifest_for(str(Path(directory).parent) if str(Path(directory).parent) != "." else "")
+        manifests[directory] = found
+        return found
+
+    for f in files:
+        if f.endswith(".rs"):
+            crate = manifest_for(str(Path(f).parent) if str(Path(f).parent) != "." else "")
+            if crate:
+                out[f] = crate
+    return out
+
+
+LANG_FAMILY = {".py": "py", ".rs": "rs", ".go": "go", ".swift": "swift", ".rb": "rb",
+               ".kt": "jvm", ".kts": "jvm", ".java": "jvm", ".scala": "jvm",
+               ".js": "js", ".jsx": "js", ".ts": "js", ".tsx": "js", ".mjs": "js", ".cjs": "js"}
+PY_IMPORT = re.compile(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\s+([\w*, ()\\\n]+)|import\s+([\w., ]+))", re.M)
+JS_IMPORT = re.compile(r"""(?:from\s*|require\(\s*|import\(\s*|^\s*import\s+)['"]([^'"]+)['"]""", re.M)
+GO_IMPORT = re.compile(r'"([^"\s]+)"')
+
+
+def module_stem(path):
+    """The name other files import a file by: its stem, or its directory for __init__/index/mod files."""
+    p = Path(path)
+    return p.parent.name if p.stem in ("__init__", "index", "mod") else p.stem
+
+
+def imported_names(path, text):
+    """Module names a Python, JS/TS or Go file imports (last path components and imported names)."""
+    family = LANG_FAMILY.get(Path(path).suffix)
+    names = set()
+    if family == "py":
+        for frm, what, plain in PY_IMPORT.findall(text):
+            for mod in ([frm] if frm else []) + [m.split(" as ")[0] for m in plain.split(",")]:
+                names.update(x for x in mod.strip().strip(".").split(".") if x)
+            names.update(w.split(" as ")[0].strip() for w in re.split(r"[,()\s]+", what) if w.strip())
+    elif family == "js":
+        for spec in JS_IMPORT.findall(text):
+            base = spec.rstrip("/").rsplit("/", 1)[-1]
+            base = re.sub(r"\.(js|jsx|ts|tsx|mjs|cjs)$", "", base)
+            names.add(spec.rstrip("/").rsplit("/", 2)[-2] if base == "index" and "/" in spec else base)
+    elif family == "go":
+        block = re.findall(r"import\s*\(([^)]*)\)|import\s+(\"[^\"]+\")", text)
+        for group, single in block:
+            for spec in GO_IMPORT.findall(group or single):
+                names.add(spec.rsplit("/", 1)[-1])
+    return names
+
+
+def reference_graph(root):
+    """(texts, defs, edges): source files, their definitions, and weighted edges from each file to the
+    files defining top-level names it uses. Shared by `eng map` (ranking) and `eng impact` (dependents)."""
     files = [f for f in (tracked_files(root, include_untracked=True) or [])
              if f.endswith(MAP_SUFFIXES) and not f.startswith(".agents/")]
     defs, texts = {}, {}
@@ -2289,8 +3077,27 @@ def map_data(root, focus=None):
         for w in set(words) & definers.keys():
             df[w] = df.get(w, 0) + 1
     n_files = max(len(texts), 1)
-    aux = re.compile(r"(^|/)(tests?|spec|fixtures?|evals?|examples?|vendor|third_party|scripts|bench(marks?)?|assets|tools|docs)(/|$)"
-                     r"|(^|/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$")
+    aux = MAP_AUX
+    crates = rust_crates(root, texts)
+    imports = {f: imported_names(f, t) for f, t in texts.items()
+               if LANG_FAMILY.get(Path(f).suffix) in ("py", "js", "go")}
+
+    def reachable(src, dst):
+        """Can src use a name defined in dst? Same language family only; Rust within the crate or its
+        declared dependencies; Python and JS/TS only through an import of dst's module; Go within the
+        package directory or through an import of it."""
+        fam = LANG_FAMILY.get(Path(src).suffix)
+        if fam != LANG_FAMILY.get(Path(dst).suffix):
+            return False
+        if fam == "rs":
+            a, b = crates.get(src), crates.get(dst)
+            return not (a and b) or a[0] == b[0] or b[0] in a[1]
+        if fam in ("py", "js"):
+            return module_stem(dst) in imports.get(src, ())
+        if fam == "go":
+            return Path(src).parent == Path(dst).parent or Path(dst).parent.name in imports.get(src, ())
+        return True
+
     edges = {}
     for f, words in idents.items():
         counts = {}
@@ -2300,12 +3107,34 @@ def map_data(root, focus=None):
                 continue
             idf = math.log((n_files + 1) / df.get(ident, 1))
             for target in targets:
-                if target != f:
+                if target != f and reachable(f, target):
                     weight = idf / len(targets) * (0.3 if aux.search(target) else 1.0)
                     counts[target] = counts.get(target, 0) + weight
         if counts:
             # Damp very common names so one popular identifier does not dominate.
             edges[f] = {t: c ** 0.5 for t, c in counts.items()}
+    return texts, defs, edges
+
+
+def dependents_of(root, changed):
+    """Files that use names defined in the changed files, strongest first."""
+    texts, _, edges = reference_graph(root)
+    changed = set(changed)
+    out = []
+    for f, targets in edges.items():
+        if f in changed:
+            continue
+        # Tests are not something other code depends on.
+        hits = {t: w for t, w in targets.items() if t in changed and not MAP_AUX.search(t)}
+        if hits:
+            out.append({"file": f, "weight": round(sum(hits.values()), 3), "uses": sorted(hits)})
+    return sorted(out, key=lambda d: (-d["weight"], d["file"]))
+
+
+def map_data(root, focus=None):
+    import math
+    texts, defs, edges = reference_graph(root)
+    aux = MAP_AUX
     # Tests, fixtures and examples matter less as starting points than product code.
     # Prior: substantial modules (many top-level definitions) matter more than small fixtures.
     personal = {v: (0.2 if aux.search(v) else 1.0) * math.sqrt(1 + sum(1 for d in defs[v] if d[3])) for v in texts}
@@ -2383,7 +3212,10 @@ def check_one_file(root, relpath, configured):
             json.loads(path.read_text(encoding="utf-8"))
             return True, ""
         if suffix == ".toml":
-            import tomllib
+            try:
+                import tomllib
+            except ImportError:
+                return True, "tomllib unavailable (Python < 3.11); TOML syntax not checked"
             tomllib.loads(path.read_text(encoding="utf-8"))
             return True, ""
     except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
@@ -2715,7 +3547,9 @@ def write_agents(root, force=False):
 
 def write_gitignore(root):
     path = Path(root) / ".gitignore"
-    needed = [EVIDENCE_DIR.as_posix() + "/", EVIDENCE_FALLBACK.as_posix() + "/", ".worktrees/"]
+    # Hooks import guard.py at run time, so Python writes bytecode under .agents/.
+    needed = [EVIDENCE_DIR.as_posix() + "/", EVIDENCE_FALLBACK.as_posix() + "/", ".worktrees/",
+              ".agents/**/__pycache__/"]
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     lines = text.splitlines()
     added = [n for n in needed if n not in lines]
@@ -2788,9 +3622,75 @@ HARNESS_HOOKS = {
 # Harnesses that read AGENTS.md and .agents/skills natively and expose no hook API the kit can use.
 NATIVE_HARNESSES = {
     "agy": "Antigravity reads AGENTS.md and .agents/skills natively; no pre-tool hook to install",
-    "opencode": "OpenCode reads AGENTS.md and .opencode/skills (linked to .agents/skills); no guard plugin yet",
 }
-KNOWN_HARNESSES = tuple(HARNESS_HOOKS) + tuple(NATIVE_HARNESSES)
+
+
+def _positions(prefix, flags):
+    """Glob patterns matching `prefix FLAG` with FLAG anywhere among the arguments."""
+    out = []
+    for flag in flags:
+        out += [f"{prefix} {flag}", f"{prefix} {flag} *", f"{prefix} * {flag}", f"{prefix} * {flag} *"]
+    return out
+
+
+def opencode_rules():
+    """The guard's rules as OpenCode 2.x permission rules: {action, resource glob, effect}.
+
+    Checked live against OpenCode 2.4.5: the shell tool is `shell`, file writes are gated as `edit`,
+    compound commands are matched per command, `*` matches any text, and the last matching rule
+    wins. Globs are coarser than guard.py: combined short flags (`-an`) and other global options
+    (`git -c k=v ...`) are not matched."""
+    rules = []
+    deny = _positions("git add", ["-A", "--all", "-u", "--update", ".", ":/"])
+    for sub in ("commit", "push", "merge", "am", "rebase"):
+        deny.append(f"git {sub} *--no-verify*")
+    deny += _positions("git commit", ["-n"])
+    ask = ["git stash"] + [f"git stash {a}*" for a in ("push", "save", "drop", "clear", "-")]
+    ask += ["git reset *--hard*"]
+    ask += _positions("git clean", ["-f", "-fd", "-df", "-fdx", "-dfx", "-xdf", "-fx", "-xf", "--force"])
+    ask += _positions("git checkout", [".", ":/"]) + _positions("git restore", [".", ":/"])
+    ask += _positions("git push", ["-f", "--force", "--mirror"]) + ["git push *--force-with-lease*"]
+    # `git -C <dir> <sub> ...` runs the same subcommand elsewhere.
+    deny += [f"git -C * {r[4:]}" for r in deny]
+    ask += [f"git -C * {r[4:]}" for r in ask]
+    rules += [{"action": "shell", "resource": r, "effect": "deny"} for r in deny]
+    rules += [{"action": "shell", "resource": r, "effect": "ask"} for r in ask]
+    rules += [{"action": "edit", "resource": r, "effect": "deny"} for r in ("*.agents/evidence/*", "*.eng-evidence/*")]
+    rules.append({"action": "edit", "resource": "*.agents/engineering.json", "effect": "ask"})
+    return rules
+
+
+def install_opencode_permissions(root):
+    """Append the guard's rules to .opencode/opencode.json `permissions`, last so they win.
+
+    Re-running moves them back to the end and never duplicates them. Returns (ok, message)."""
+    path = Path(root) / ".opencode" / "opencode.json"
+    if (Path(root) / ".opencode" / "opencode.jsonc").exists():
+        return False, ".opencode/opencode.jsonc exists; not editing a JSONC file (add the rules from references/harness-contract.md by hand)"
+    settings = {}
+    if path.exists():
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return False, f"{rel(root, path)} is not valid JSON; not changing it"
+        if not isinstance(settings, dict):
+            return False, f"{rel(root, path)} is not a JSON object; not changing it"
+    current = settings.get("permissions", [])
+    if not isinstance(current, list):
+        return False, f"{rel(root, path)} has a non-list `permissions`; not changing it"
+    ours = opencode_rules()
+    kept = [r for r in current if r not in ours]
+    updated = kept + ours
+    if updated == current:
+        return True, f"{rel(root, path)} already has the Invincible rules"
+    settings.setdefault("$schema", "https://opencode.ai/config.json")
+    settings["permissions"] = updated
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, json.dumps(settings, indent=2) + "\n")
+    return True, f"{rel(root, path)}: {len(ours)} guard rules (OpenCode permissions, last match wins)"
+
+
+KNOWN_HARNESSES = tuple(HARNESS_HOOKS) + tuple(NATIVE_HARNESSES) + ("opencode",)
 GUARD_MARKERS = ("agent-hooks/guard.py", "agent-hooks/claude-guard.py")
 STOP_MARKER = "evidence fresh --hook"
 
@@ -2981,6 +3881,11 @@ def cmd_init(args):
         if harness in NATIVE_HARNESSES:
             print(f"eng init: {NATIVE_HARNESSES[harness]}")
             continue
+        if harness == "opencode":
+            ok, message = install_opencode_permissions(root)
+            print(f"eng init: {message}", file=sys.stdout if ok else sys.stderr)
+            failed = failed or not ok
+            continue
         ok, message = install_harness_hooks(root, harness, stop_gate=getattr(args, "stop_gate", False))
         print(f"eng init: {message}", file=sys.stdout if ok else sys.stderr)
         failed = failed or not ok
@@ -3048,7 +3953,7 @@ def main(argv=None):
     p.add_argument("--ci", action="store_true", help="install the CI workflow template")
     p.add_argument("--agents", action="append", metavar="AGENT[,AGENT]",
                    help="integrate these agents: claude, codex, gemini, goose (guard hooks, instruction files), "
-                        "agy, opencode (native; nothing to install), or auto (those installed or configured)")
+                        "opencode (permission rules), agy (native; nothing to install), or auto (those installed or configured)")
     p.add_argument("--guard", action="append", metavar="AGENT[,AGENT]", help="same as --agents")
     p.add_argument("--stop-gate", action="store_true",
                    help="with --guard: block the agent from finishing until evidence covers its changes")
@@ -3074,6 +3979,16 @@ def main(argv=None):
 
     p = sub.add_parser("audit-actions", help="require GitHub Actions pinned to commit SHAs")
     p.set_defaults(func=cmd_audit_actions)
+
+    p = sub.add_parser("mutate", help="mutation testing (Python, JS/TS, Go, Rust, Swift, Kotlin, Java, C#, C/C++): do the tests notice wrong code?")
+    p.add_argument("file")
+    p.add_argument("--test", required=True, help="command that runs the tests (exit 0 = pass)")
+    p.add_argument("--build", default=None,
+                   help="build command run first for each mutant; one that fails to build is invalid, not killed")
+    p.add_argument("--limit", type=int, default=60, help="most mutants to try (default 60)")
+    p.add_argument("--timeout", type=float, default=300, help="seconds per test run (default 300)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_mutate)
 
     p = sub.add_parser("task", help="check a task file's acceptance criteria and their checks")
     p.add_argument("action", choices=["check"])
@@ -3137,12 +4052,17 @@ def main(argv=None):
     p.set_defaults(func=cmd_guard)
 
     p = sub.add_parser("evidence", help="inspect and verify the evidence chain")
-    p.add_argument("action", choices=["verify", "list", "show", "fresh"])
+    p.add_argument("action", choices=["verify", "list", "show", "fresh", "sign"])
     p.add_argument("id", nargs="?", default=None)
     p.add_argument("--require-head", action="store_true",
                    help="fresh: also require evidence for a clean HEAD")
     p.add_argument("--hook", action="store_true",
                    help="fresh: exit 2 with the reason on stderr when stale (Stop-hook protocol)")
+    p.add_argument("--key", default=None, help="sign: SSH key (default: engineering.json evidence.signing_key, "
+                                               "then git's SSH user.signingkey)")
+    p.add_argument("--allowed-signers", default=None,
+                   help="verify: also check signatures against this git-style allowed-signers file")
+    p.add_argument("--require-signed", action="store_true", help="verify: with --allowed-signers, fail unsigned records")
     p.set_defaults(func=cmd_evidence)
 
     p = sub.add_parser("worktree", help="isolated worktrees")

@@ -45,6 +45,8 @@ shared tokens or components without checking their other uses.
 
 1. Map the workflow and its states before writing code; list which states exist today.
 2. Find the existing components and tokens for each piece. Reuse first, extend second, create last.
+   When the design system has a gap (an icon, font, animation or effect), take it from
+   `references/resources.md` and follow that file's license and accessibility rules.
 3. Implement the states, starting from the failure and empty states rather than the happy path.
 4. Make it accessible as you build: semantic elements, labels, focus management on open/close,
    errors announced and tied to their fields, no information conveyed by color alone.

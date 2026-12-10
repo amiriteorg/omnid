@@ -21,6 +21,9 @@ Open `.agents/engineering.json`. The installer guessed `fast` and `full` command
   there (a pre-existing failure the user should know about) or comes from a wrong command (fix the
   command). Do not edit tests or loosen checks to get green.
 - For Apple projects the commands are `./.agents/bin/eng apple test --platform <p>`; run each once.
+  When the Xcode project or package is not at the repository root, pass `--project <path>.xcodeproj`
+  or `--workspace <path>.xcworkspace`, or keep the repository's own commands (for example
+  `swift test --package-path <dir>`).
 
 ## 3. Fill the charter
 
@@ -37,11 +40,18 @@ stack (for example `apple-platforms`, `android-platform`, `web-platform`, `backe
 
 ## 5. Check the agent wiring
 
+If the repository formats or lints JSON or Markdown, run its formatter on the files the installer
+wrote (`.claude/settings.json`, `.gemini/settings.json`, `.codex/hooks.json`, `CLAUDE.md`) before the
+gate: the installer cannot know the house style, and a lint failure there is yours to fix, not a
+reason to loosen the linter.
+
 The installer wired the agents it found (`--agents`). Confirm the files it reported exist
 (`CLAUDE.md`, `.claude/settings.json`, `.codex/hooks.json`, `.gemini/settings.json`, ...). Tell the user
-that two agents ignore a repository's hooks until it is trusted: Codex disables project-local
-configuration (including `.codex/hooks.json`) until they run `codex exec --trust` or approve the hooks
-with `/hooks`, and Gemini CLI restricts untrusted folders (it overrides the approval mode there), so they should
+that two agents ignore a repository's hooks until it is trusted: Codex needs two separate approvals.
+It ignores project-local configuration (including `.codex/hooks.json`) until the project is trusted
+(`codex exec --trust`). Even then it skips each hook until that exact hook is trusted, which is done
+with `/hooks` in the interactive CLI. Project trust alone is not enough: in a live check, Codex ran
+`git add -A` with no warning. Also, and Gemini CLI restricts untrusted folders (it overrides the approval mode there), so they should
 trust the folder for its hooks to apply reliably.
 
 ## 6. Record the baseline

@@ -56,6 +56,10 @@ be committed. Production data and credentials are out of scope.
 - The regression test fails on the pre-fix revision with the expected assertion/error.
 - It passes on the post-fix revision.
 - The failure is not masked by a broad `catch`, a timeout, a retry, or a skipped test.
+- `./.agents/bin/eng mutate <changed file> --test "<targeted test command>"` (Python, JS/TS, Go, Rust,
+  Swift, Kotlin, Java, C#, C/C++; for compiled languages add `--build "<build command>"` so a mutant
+  that does not compile is reported invalid, not killed) leaves no
+  survivor on the lines you fixed (or each survivor is explained as equivalent).
 - `eng verify --profile fast` passes; full gate passes for shared or risky surfaces.
 - No existing test was removed or weakened without an explicit contract change.
 

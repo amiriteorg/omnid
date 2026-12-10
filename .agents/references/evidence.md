@@ -39,3 +39,21 @@ successful. `eng evidence verify` recomputes content hashes and checks the chain
   data from test output; treat evidence artifacts as confidential.
 - `eng evidence verify` failure means the record or chain was altered. Investigate; do not
   regenerate over it.
+
+## Signing
+
+Hash chaining catches edits, but someone who rewrites the whole chain can make it consistent again. A
+signature ties each record to a key, the way git signs commits with SSH:
+
+```sh
+./.agents/bin/eng evidence sign --key ~/.ssh/id_ed25519      # the latest record -> <id>.json.sig
+./.agents/bin/eng evidence verify --allowed-signers .agents/allowed_signers --require-signed
+```
+
+- **Which key signs:** `--key` first, then `evidence.signing_key` in `engineering.json` (which also
+  signs every `eng verify` run), then git's SSH `user.signingkey`.
+- **The allowed-signers file** uses git's format: `principal namespaces="eng-evidence" ssh-ed25519 AAAA...`.
+- **Failures:** a signature from a key not in the file fails verification, and so does a signature
+  copied from another record. `--require-signed` also fails any record with no signature.
+- **What it proves:** only that the record came from someone holding the key. The strongest setup
+  keeps the key in CI, out of the agent's reach.

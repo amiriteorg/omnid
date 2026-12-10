@@ -52,9 +52,9 @@ commands; this file explains the generic workflow. Do not duplicate the same rul
 | `eng init [--force] [--hooks] [--ci] [--agents <list>] [--stop-gate]` | Write config, AGENTS section, skill links, git hooks, CI, and agent guard/stop hooks. |
 | `eng verify --profile fast` | Run configured fast commands; write evidence. |
 | `eng verify --profile full` | Fast/full commands + required security scans. |
-| `eng impact --base <ref>` | Changed files, symbols, references, likely tests, contracts. |
+| `eng impact --base <ref>` | Changed files, symbols, references, likely tests, contracts, dependents (from the `eng map` graph; import-aware for Python, JS/TS and Go, crate-aware for Rust), skills to load. |
 | `eng security [--json] [--require]` | gitleaks, semgrep, OSV, actionlint, zizmor when installed. |
-| `eng audit-actions` | Require every `uses:` to be a 40-hex commit SHA (or a reviewed exception). |
+| `eng audit-actions` | Require every `uses:` in `.github/workflows/` and `.agents/ci/` to be a 40-hex commit SHA (or a reviewed exception). Exit 1: unpinned references. Exit 2: something the audit cannot read with certainty (a quoted, escaped or flow-style `uses`, anchors/aliases/merge keys/tags, multiple documents, non-UTF-8, symlinks), so the result is incomplete, not clean. |
 | `eng audit-workflows [--json]` | Token permissions, `pull_request_target` checkouts and script injection in workflows. |
 | `eng apple test/build/destination --platform <p>` | Xcode build/test on a simulator that satisfies the deployment target, or the Mac. |
 | `eng provenance verify <statement> <artifacts...>` | Check artifacts against an in-toto/SLSA statement from `release-check --attest`. |
@@ -63,8 +63,10 @@ commands; this file explains the generic workflow. Do not duplicate the same rul
 | `eng perf-check ...` | Compare measured metrics with an accepted baseline; fail on a regression beyond the tolerance. |
 | `eng guard staged` | Pre-commit guard: secrets, conflict markers, sensitive/large files. |
 | `eng worktree create/list/remove` | Isolated `.worktrees/<name>` with an owner record. |
-| `eng evidence verify/list/show` | Recompute hashes and check the evidence chain. |
-| `eng evidence fresh [--hook]` | Does a record (any verdict) cover the exact current tree? The stop gate. |
+| `eng evidence verify/list/show` | Recompute hashes and check the evidence chain. `--allowed-signers F [--require-signed]` also checks signatures. |
+| `eng evidence sign [id] [--key K]` | Sign a record (default: the latest) with an SSH key, as git signs commits. |
+| `eng evidence fresh [--hook]` | The stop gate. Uncommitted changes, or commits that aren't on any remote yet, need a record (any verdict) covering exactly those bytes. Records are matched by content, so verifying and then committing still counts. A clean tree whose HEAD is on a remote passes, and so does any clean tree when there is no remote. |
+| `eng mutate <file> --test <cmd>` | Mutation testing for Python and the C family (JS/TS, Go, Rust, Swift, Kotlin, Java, C#, C/C++): change the code in small ways; survivors are behavior no test notices. |
 | `eng task check <TASK.md> [--run]` | Every acceptance criterion names a check; `--run` executes them. |
 | `eng map [--tokens N] [--focus F] [--base REF]` | Aider-style ranked repo map: files by PageRank over cross-file references, with signatures. |
 | `eng check-file <paths...>` | Fast syntax check of edited files; `file_checks` globs in `engineering.json` add commands. |
@@ -155,7 +157,10 @@ not publish, sign or deploy; human approval remains required. `--require-sbom` a
 predicate: the artifacts and their digests as subjects, the commit, version and builder, and the
 evidence the release relied on. It is unsigned; sign it in CI (for example
 `cosign attest-blob --predicate <predicate.json> --type slsaprovenance1 <artifact>` with keyless OIDC).
-Anyone can then check artifacts against it:
+`.agents/ci/release-attest.yml` is a release workflow template that does this on a version tag: full
+gate, build (a step that fails until the repository fills it in), `release-check --attest`, keyless
+cosign signing, signature verification against the workflow's own identity, and upload. Anyone can
+then check artifacts against the statement:
 
 ```sh
 ./.agents/bin/eng provenance verify dist/provenance.intoto.json dist/app.tar.gz
@@ -196,7 +201,7 @@ so an agent cannot finish with changes no verification covers. After each edit, 
 | Gemini CLI | `context.fileName` | native (`.agents/skills`) | `BeforeTool` | `AfterTool` | `AfterAgent` |
 | Goose | — | — | plugin `PreToolUse` | — | `Stop` |
 | Antigravity (`agy`) | native | native | — | — | — |
-| OpenCode | native | `.opencode/skills` link | — | — | — |
+| OpenCode | native | `.opencode/skills` link | `permissions` rules in `.opencode/opencode.json` | — | — |
 
 Any other harness (invincible-agent included) implements `references/harness-contract.md`: read
 `AGENTS.md`, load skills by description, pipe tool calls to `guard.py --harness generic` (exit 2

@@ -53,6 +53,11 @@ simulators you did not create.
    `#if os(...)` or `canImport` sparingly and test each branch on its platform.
 3. Design for every size class: compact and regular width, iPad multitasking and Stage Manager
    resizing, Mac window resizing, menu commands and keyboard shortcuts, pointer hover and focus.
+   Use the system design language. On OS 26 and later, use standard bars, toolbars and controls, which
+   take Liquid Glass automatically. Apply `glassEffect` (grouped in a `GlassEffectContainer`) only to
+   custom floating controls, never to content. Don't hand-roll blur materials. Check the result with
+   Reduce Transparency and Increase Contrast turned on. Earlier deployment targets keep the older
+   materials behind `#available`.
 4. Accessibility from the start: labels and traits on custom controls, Dynamic Type without
    truncation of essential text, VoiceOver order, Reduce Motion, sufficient contrast in both modes.
 5. Concurrency: isolate UI state to `@MainActor`; move I/O and heavy work off the main actor; cancel
