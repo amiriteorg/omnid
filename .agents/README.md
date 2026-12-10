@@ -1,7 +1,9 @@
-# eng — repository engineering controls
+# Invincible — repository engineering controls
 
-This directory is a self-contained copy of the `eng` kit. It gives an agent, a human and CI the
-same answers about what to run, what changed, what was verified, and what remains unverified.
+This directory is a self-contained copy of the [Invincible](https://invincible.run) kit: the
+standard every agent follows (`STANDARD.md`) and the `eng` CLI that enforces it. It gives an agent,
+a human and CI the same answers about what to run, what changed, what was verified, and what
+remains unverified.
 
 It is deliberately small: Python standard library plus git, with optional external scanners. It does
 not run a background service, require a database, or call a model.
@@ -10,47 +12,62 @@ not run a background service, require a database, or call a model.
 
 ```text
 .agents/
+  STANDARD.md             the engineering standard every agent follows
+  BOOTSTRAP.md            the setup checklist an agent completes right after installing
   bin/eng                 entry point
   lib/eng.py              one dependency-free CLI
-  skills/                 ten task skills (SKILL.md)
-  references/             lifecycle, evidence and trust policy
+  skills/                 seventeen task skills (SKILL.md)
+  references/             lifecycle, evidence, trust, architecture, operating model, release,
+                          harness contract
+  templates/              AGENTS.md charter, TASK, ADR and pull request templates
   config/                 semgrep, gitleaks and guard allowlist
-  hooks/                  pre-commit and pre-push
+  hooks/                  git pre-commit and pre-push
+  agent-hooks/            pre-tool guard for every agent harness (opt-in: init --agents ...)
   ci/                     standalone workflow template
   engineering.json        this repository's authoritative commands
   evidence/               hash-chained run records (gitignored)
 ```
 
-`AGENTS.md` remains the repository's policy. `engineering.json` holds commands; this file explains
-the generic workflow. Do not duplicate the same rule in three places.
+`AGENTS.md` is the repository's charter and overrides `STANDARD.md`. `engineering.json` holds
+commands; this file explains the generic workflow. Do not duplicate the same rule in three places.
 
 ## Daily loop
 
-1. **Map** — `./.agents/bin/eng detect` and read `AGENTS.md`.
-2. **Impact** — `./.agents/bin/eng impact --base origin/main` before editing shared code.
+1. **Map** — `./.agents/bin/eng detect`, `./.agents/bin/eng map` (the most-referenced files and their
+   definitions within a token budget), and read `AGENTS.md` and `.agents/STANDARD.md`.
+2. **Impact** — `./.agents/bin/eng impact --base origin/main` before editing shared code; load the
+   skills it lists.
 3. **Baseline** — `./.agents/bin/eng verify --profile fast`; record pre-existing failures.
 4. **Isolate** — `./.agents/bin/eng worktree create <task>` for parallel or risky work.
 5. **Implement** — smallest reversible change; add the regression test.
 6. **Verify** — fast profile, targeted tests, then full profile for risky surfaces.
-7. **Report** — commands run, results, skips, residual risk, evidence id.
+7. **Report** — commands run, results, skips, residual risk, evidence id. `./.agents/bin/eng evidence
+   fresh` confirms the report covers the code as it is now (the stop gate enforces this).
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
 | `eng detect [--json]` | Stacks, manifests, modules, tests, CI, interfaces, ownership. |
-| `eng init [--force] [--hooks] [--ci]` | Write config, AGENTS section, harness links, hooks, CI. |
+| `eng init [--force] [--hooks] [--ci] [--agents <list>] [--stop-gate]` | Write config, AGENTS section, skill links, git hooks, CI, and agent guard/stop hooks. |
 | `eng verify --profile fast` | Run configured fast commands; write evidence. |
 | `eng verify --profile full` | Fast/full commands + required security scans. |
 | `eng impact --base <ref>` | Changed files, symbols, references, likely tests, contracts. |
 | `eng security [--json] [--require]` | gitleaks, semgrep, OSV, actionlint, zizmor when installed. |
 | `eng audit-actions` | Require every `uses:` to be a 40-hex commit SHA (or a reviewed exception). |
+| `eng audit-workflows [--json]` | Token permissions, `pull_request_target` checkouts and script injection in workflows. |
+| `eng apple test/build/destination --platform <p>` | Xcode build/test on a simulator that satisfies the deployment target, or the Mac. |
+| `eng provenance verify <statement> <artifacts...>` | Check artifacts against an in-toto/SLSA statement from `release-check --attest`. |
 | `eng artifact <paths...>` | SHA-256 and size for release artifacts. |
 | `eng release-check ...` | Require clean HEAD, passing full evidence, version, notes, rollback, artifacts and a performance comparison; write release evidence. |
 | `eng perf-check ...` | Compare measured metrics with an accepted baseline; fail on a regression beyond the tolerance. |
 | `eng guard staged` | Pre-commit guard: secrets, conflict markers, sensitive/large files. |
 | `eng worktree create/list/remove` | Isolated `.worktrees/<name>` with an owner record. |
 | `eng evidence verify/list/show` | Recompute hashes and check the evidence chain. |
+| `eng evidence fresh [--hook]` | Does a record (any verdict) cover the exact current tree? The stop gate. |
+| `eng task check <TASK.md> [--run]` | Every acceptance criterion names a check; `--run` executes them. |
+| `eng map [--tokens N] [--focus F] [--base REF]` | Aider-style ranked repo map: files by PageRank over cross-file references, with signatures. |
+| `eng check-file <paths...>` | Fast syntax check of edited files; `file_checks` globs in `engineering.json` add commands. |
 | `eng doctor [--json]` | Tool and repository readiness. |
 
 `--json` works before or after the subcommand. `--root <path>` selects another repository.
@@ -69,6 +86,16 @@ the generic workflow. Do not duplicate the same rule in three places.
 | `contract-guardian` | APIs, schemas, formats, migrations. |
 | `failure-investigator` | Reproduce, root-cause, permanent guard. |
 | `release-verifier` | Artifact-bound release evidence and rollback. |
+| `architecture` | Decide structure with alternatives, an ADR and an executable fitness check. |
+| `code-review` | Independent review that reproduces claims on the candidate SHA. |
+| `ui-ux` | Every state, accessible controls, screenshots at supported sizes. |
+| `apple-platforms` | iOS, iPadOS, macOS, watchOS, visionOS: per-platform tests, size classes, privacy, signing. |
+| `android-platform` | Kotlin, Compose, Gradle: process death, window sizes, R8 release builds, permissions. |
+| `web-platform` | Web Vitals, bundle size, rendering model, browser matrix, security headers, e2e. |
+| `backend-services` | Timeouts and idempotency, expand/contract migrations, observability, safe rollout. |
+
+Skills may declare `paths:` globs in their frontmatter; `eng impact` lists the skills whose globs
+match the changed files under "skills to load".
 
 Skills activate from their frontmatter description. They are task-specific; repository rules stay in
 `AGENTS.md`.
@@ -124,6 +151,16 @@ hash-chained release record containing the artifact digest and the evidence it r
 not publish, sign or deploy; human approval remains required. `--require-sbom` and `--sbom`,
 `--signature`, `--provenance` record optional artifact material.
 
+`--attest dist/provenance.intoto.json` also writes an in-toto v1 statement with a SLSA provenance v1
+predicate: the artifacts and their digests as subjects, the commit, version and builder, and the
+evidence the release relied on. It is unsigned; sign it in CI (for example
+`cosign attest-blob --predicate <predicate.json> --type slsaprovenance1 <artifact>` with keyless OIDC).
+Anyone can then check artifacts against it:
+
+```sh
+./.agents/bin/eng provenance verify dist/provenance.intoto.json dist/app.tar.gz
+```
+
 ## Security
 
 - `gitleaks` scans tracked files only (a hard-linked tree), so build output and evidence logs are not
@@ -143,10 +180,28 @@ to commit SHAs in the template; update them deliberately.
 
 ## Harnesses
 
-- Claude Code: `.claude/skills` symlinks to `.agents/skills` (created by `init`).
-- OpenCode: `.opencode/skills` symlinks to `.agents/skills`.
-- Codex CLI and other AGENTS.md readers: discover the controls through `AGENTS.md`.
-- Any harness: `./.agents/bin/eng` is a plain executable.
+`eng init --agents claude,codex,gemini,goose,agy,opencode [--stop-gate]` (or `install.sh --agents`)
+wires each agent to the kit; existing settings are kept and an unparseable file is left alone and
+reported. The guard (`.agents/agent-hooks/guard.py`) denies `git add -A`, `--no-verify` and evidence
+edits, and asks before stash, hard reset, clean, force push or a change to `engineering.json`
+(denies with a reason on harnesses that cannot ask). The stop gate runs `eng evidence fresh --hook`,
+so an agent cannot finish with changes no verification covers. After each edit, the post-edit hook
+(`agent-hooks/check-edit.py`, Claude Code `PostToolUse` and Gemini CLI `AfterTool`) runs
+`eng check-file` and hands syntax errors straight back to the model.
+
+| Agent | Instructions | Skills | Guard | Edit check | Stop gate |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | `CLAUDE.md` imports `AGENTS.md` | `.claude/skills` link | `PreToolUse` | `PostToolUse` | `Stop` |
+| Codex CLI | native | native (`.agents/skills`) | `.codex/hooks.json` `PreToolUse` | — | `Stop` |
+| Gemini CLI | `context.fileName` | native (`.agents/skills`) | `BeforeTool` | `AfterTool` | `AfterAgent` |
+| Goose | — | — | plugin `PreToolUse` | — | `Stop` |
+| Antigravity (`agy`) | native | native | — | — | — |
+| OpenCode | native | `.opencode/skills` link | — | — | — |
+
+Any other harness (invincible-agent included) implements `references/harness-contract.md`: read
+`AGENTS.md`, load skills by description, pipe tool calls to `guard.py --harness generic` (exit 2
+denies), and run `eng evidence fresh --hook` before finishing. `./.agents/bin/eng` is a plain
+executable everywhere.
 
 ## Upgrade and rollback
 

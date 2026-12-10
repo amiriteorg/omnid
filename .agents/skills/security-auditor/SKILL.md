@@ -1,6 +1,7 @@
 ---
 name: security-auditor
 description: Audit a change or component for security risk. Use when code handles input, authentication, authorization, secrets, subprocesses, files, network requests, serialization, dependencies or CI permissions; also use before a release or when a scanner reports a finding.
+paths: ["*auth*", "*token*", "*secret*", "*crypto*", "*password*", "*.github/workflows/*", "*Dockerfile*", "*.entitlements", "*permission*"]
 ---
 
 # Security auditor

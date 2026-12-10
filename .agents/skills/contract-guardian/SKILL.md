@@ -1,6 +1,7 @@
 ---
 name: contract-guardian
 description: Protect public APIs, ABIs, schemas, serialization formats, protocols, CLI behavior and migration invariants. Use when a change alters an interface consumers depend on, when adding a schema migration, or when compatibility must be proven with fixtures.
+paths: ["*.proto", "*.graphql", "*.gql", "*.sql", "*openapi*", "*schema*", "*migrations/*", "*.avsc", "*.thrift"]
 ---
 
 # Contract guardian
@@ -45,14 +46,17 @@ coordination.
 2. Classify the change: additive and optional; behavior-preserving; breaking. Check the repository's
    versioning policy before choosing.
 3. Add or update fixtures: one payload/input from the previous version, one from the new version.
-   Test both directions where the protocol allows it.
+   Test both directions where the protocol allows it. Where the stack has a property-based tester
+   (Hypothesis, fast-check, proptest, SwiftCheck), add a round-trip property: `decode(encode(x)) == x`
+   for generated `x`, which finds the edge cases a hand-written fixture misses.
 4. For persisted data, write the migration and a rollback. Test on a copy, including a partially
    migrated state.
 5. Update the contract source of truth (schema, OpenAPI, docs) and all generated artifacts with the
    documented command.
 6. Run compatibility tests, the relevant integration tests, and the full gate.
 7. If breaking, require explicit approval; provide a deprecation window and a consumer migration
-   guide.
+   guide. Mark the commit as breaking the Conventional Commits way (`feat!:` or a
+   `BREAKING CHANGE:` footer) so release tooling bumps the major version.
 
 ## Verification
 

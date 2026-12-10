@@ -38,9 +38,14 @@ be committed. Production data and credentials are out of scope.
 
 1. Reproduce with the smallest input. Record the command, exit code and relevant output.
 2. Add the regression test in the existing test file for that area. Use the project's naming and
-   fixture style; avoid a new file named after the issue unless policy says otherwise.
-3. Run the test against the unfixed revision. Use `git stash`/a worktree, not a hand-edited
-   expectation, to prove it fails for the reported reason.
+   fixture style; avoid a new file named after the issue unless policy says otherwise. When the bug
+   lives in an input space (parsing, ranges, arithmetic, encodings), also add a property-based test
+   if the stack has one (Hypothesis, fast-check, proptest, SwiftCheck): it explores edge cases you
+   did not think of, and its shrunk counterexample is the best regression input.
+3. Run the test against the unfixed revision in a separate worktree
+   (`./.agents/bin/eng worktree create repro-<id> --base <pre-fix-sha>`), not by stashing (which can
+   hide another agent's work) and not with a hand-edited expectation, to prove it fails for the
+   reported reason.
 4. Implement the smallest fix. Do not combine it with a refactor.
 5. Run the new test, the neighboring tests, then the fast profile and the required full gate.
 6. Re-run the original reproduction. Confirm the failure mode is gone, not merely hidden.

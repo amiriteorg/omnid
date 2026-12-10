@@ -1,6 +1,7 @@
 ---
 name: release-verifier
 description: Validate release readiness before publishing or tagging. Use when preparing a version, artifact, app build, package or deployment; when checking provenance, signatures, compatibility, security findings, rollback and final evidence.
+paths: ["CHANGELOG*", "VERSION", "*release*", "*.github/workflows/release*"]
 ---
 
 # Release verifier

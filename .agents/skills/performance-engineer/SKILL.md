@@ -1,6 +1,7 @@
 ---
 name: performance-engineer
 description: Establish baselines, locate bottlenecks, and prove performance changes under reproducible conditions. Use for hot-path changes, latency or memory regressions, benchmark design, or any claim that code is faster.
+paths: ["bench/*", "*benchmark*", "*perf*"]
 ---
 
 # Performance engineer
