@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Searches answer about 0.7 ms sooner, a fifth to a third of the time most took. The passage shown with each
+  result stems only the words that can be one of the query's, not every word of the page.
+
 ## 0.1.10 (2026-11-29)
 
 - Fixed: the search page's start screen listed no Gemini, Gopher, IRC or Yggdrasil sites. Their

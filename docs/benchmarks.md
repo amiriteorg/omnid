@@ -94,6 +94,21 @@ still answers in under 5 ms at this size, and before it a half-typed word
 found nothing. The close-spelling pass runs only when nothing matches, so it
 adds nothing to a search that finds something.
 
+Snippets that stem only what can match (2026-12-27, Apple M3 Pro, a MacBook). A profile put about
+half of a search's time in the passages shown with its results: each stemmed every word of its page.
+Now only words that start with the same letter as one of the query's are stemmed, as stemming never
+changes that letter. 50,000 documents, 200 timed runs per shape, two alternating runs each, p50 / p95 ms:
+
+| Query | before | first letters only |
+|---|---|---|
+| common word | 2.58–2.60 / 2.67–2.72 | 1.86–1.89 / 1.90–1.92 |
+| rare word | 1.95–1.96 / 1.96–2.13 | 1.22–1.24 / 1.25–1.28 |
+| two words | 3.34–3.35 / 3.39–3.63 | 2.59–2.64 / 2.62–2.68 |
+| "phrase" | 15.58–15.64 / 15.83–16.08 | 14.81–14.99 / 15.36–15.38 |
+| network filter (empty text) | 1.13–1.16 / 1.14–1.17 | 0.38–0.39 / 0.38–0.47 |
+| any-word fallback | 2.15–2.20 / 2.16–2.21 | 1.44–1.48 / 1.46–1.56 |
+| page 5 | 2.49–2.53 / 2.50–2.59 | 1.80–1.84 / 1.84–1.85 |
+
 ## Ranking quality
 
     cargo run --release -p omnid --example eval_ranking -- fetch target/eval/torproject 400

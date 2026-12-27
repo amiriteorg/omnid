@@ -14,7 +14,8 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, 
 use tantivy::schema::{FAST, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value};
 use tantivy::snippet::{Snippet, SnippetGenerator};
 use tantivy::tokenizer::{
-    AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer,
+    AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer, Token,
+    TokenFilter, TokenStream, Tokenizer,
 };
 use tantivy::{
     BitSet, DateTime, DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher, SegmentOrdinal,
@@ -383,10 +384,8 @@ impl SearchIndex {
             q.networks.iter().filter_map(|n| network_counts.get(n)).sum()
         };
 
-        let mut snippets = SnippetGenerator::create(searcher, &*text_query, f.body)?;
-        snippets.set_max_num_chars(SNIPPET_CHARS);
-        let mut titles = SnippetGenerator::create(searcher, &*text_query, f.title)?;
-        titles.set_max_num_chars(1_000);
+        let bodies = snippets(searcher, &*text_query, f.body, SNIPPET_CHARS)?;
+        let titles = snippets(searcher, &*text_query, f.title, 1_000)?;
 
         let mut hits = Vec::new();
         let mut grouped = HashSet::new();
@@ -406,7 +405,7 @@ impl SearchIndex {
                 last_seen: date(&doc, f.last_seen),
                 lang: doc.get_first(f.lang).and_then(|v| v.as_str()).map(str::to_owned),
                 title_spans: spans(&titles.snippet(&title), &title),
-                snippet: spans(&snippets.snippet(&text(&doc, f.body)), &description),
+                snippet: spans(&bodies.snippet(&text(&doc, f.body)), &description),
                 title,
                 description,
                 score,
@@ -736,6 +735,89 @@ fn depth(url: &str) -> u64 {
     }
 }
 
+/// What `SnippetGenerator::create` makes, but stemming only the words that can be one of the query's: a snippet reads every
+/// word of a page, and stemming them was most of its cost.
+fn snippets(searcher: &Searcher, query: &dyn Query, field: Field, max_chars: usize) -> Result<SnippetGenerator> {
+    let mut terms = BTreeMap::new();
+    query.query_terms(&mut |term, _| {
+        if term.field() == field
+            && let Some(text) = term.value().as_str()
+        {
+            terms.insert(text.to_owned(), term.clone());
+        }
+    });
+    let mut scores = BTreeMap::new();
+    for (text, term) in terms {
+        let found = searcher.doc_freq(&term)?;
+        if found > 0 {
+            scores.insert(text, 1.0 / (1.0 + found as Score));
+        }
+    }
+    let analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(40))
+        .filter(LowerCaser)
+        .filter(AsciiFoldingFilter)
+        .filter(StartsLike(scores.keys().filter_map(|text| text.chars().next()).collect()))
+        .filter(Stemmer::new(Language::English))
+        .build();
+    Ok(SnippetGenerator::new(scores, analyzer, field, max_chars))
+}
+
+/// Empties every word that starts with none of these letters. Stemming a word leaves its first letter as it is, so such a
+/// word is none of the query's either way. It stays in its place, as a snippet is cut by where the words are.
+#[derive(Clone)]
+struct StartsLike(Arc<[char]>);
+
+#[derive(Clone)]
+struct StartsLikeFilter<T> {
+    letters: Arc<[char]>,
+    inner: T,
+}
+
+struct StartsLikeStream<T> {
+    letters: Arc<[char]>,
+    tail: T,
+}
+
+impl TokenFilter for StartsLike {
+    type Tokenizer<T: Tokenizer> = StartsLikeFilter<T>;
+
+    fn transform<T: Tokenizer>(self, inner: T) -> StartsLikeFilter<T> {
+        StartsLikeFilter { letters: self.0, inner }
+    }
+}
+
+impl<T: Tokenizer> Tokenizer for StartsLikeFilter<T> {
+    type TokenStream<'a> = StartsLikeStream<T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        StartsLikeStream { letters: self.letters.clone(), tail: self.inner.token_stream(text) }
+    }
+}
+
+impl<T: TokenStream> TokenStream for StartsLikeStream<T> {
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        let token = self.tail.token_mut();
+        // Folding makes some letters capitals ("ʀ"), and a snippet looks a word up in lower case.
+        let first = token.text.chars().next().and_then(|letter| letter.to_lowercase().next());
+        if !first.is_some_and(|letter| self.letters.contains(&letter)) {
+            token.text.clear();
+        }
+        true
+    }
+
+    fn token(&self) -> &Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        self.tail.token_mut()
+    }
+}
+
 /// Splits a snippet into marked and unmarked runs; `fallback` unmarked when
 /// nothing in it matched.
 fn spans(snippet: &Snippet, fallback: &str) -> Vec<Span> {
@@ -797,6 +879,60 @@ fn single_token(analyzer: &mut TextAnalyzer, word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_are_those_of_the_index_tokenizer() {
+        let bodies = [
+            "Running relays: the relay runs, a runner's RELAYED traffic ran on. Skies, sky and dying hidden services.",
+            "Le café de l'École est fermé; the cafes re-open, Élan vital, ʀelays ᴄafé. Зеркала onion mirrors mirrored a mirror.",
+            &format!("{}and one relay at the end", "filler words that match nothing at all, ".repeat(20)),
+        ];
+        let docs: Vec<_> = (0..bodies.len())
+            .map(|i| IndexedDoc {
+                body: bodies[i].to_owned(),
+                ..doc(&format!("http://a.example/{i}"), Network::Clearnet, "Relays and cafés", &format!("h{i}"))
+            })
+            .collect();
+        let index = index_of(&docs);
+        let searcher = index.reader.searcher();
+        for text in
+            ["relays", "cafe ecole", "\"hidden services\"", "sky dying", "mirrors зеркала", "running nothing", ""]
+        {
+            let query = index.parse(text, false);
+            for (field, chars) in [(index.fields.body, SNIPPET_CHARS), (index.fields.title, 1_000)] {
+                let mut plain = SnippetGenerator::create(&searcher, &*query, field).unwrap();
+                plain.set_max_num_chars(chars);
+                let quick = snippets(&searcher, &*query, field, chars).unwrap();
+                for doc in &docs {
+                    let of = |snippet: Snippet| (snippet.fragment().to_owned(), snippet.highlighted().to_vec());
+                    for text in [&doc.body, &doc.title] {
+                        assert_eq!(of(quick.snippet(text)), of(plain.snippet(text)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stemming_leaves_the_first_letter() {
+        let mut stemmer =
+            TextAnalyzer::builder(SimpleTokenizer::default()).filter(Stemmer::new(Language::English)).build();
+        let letters: Vec<char> = ('a'..='z').collect();
+        let mut words: Vec<String> = letters.iter().map(char::to_string).collect();
+        let mut last = words.clone();
+        for _ in 0..3 {
+            last = last.iter().flat_map(|w| letters.iter().map(move |c| format!("{w}{c}"))).collect();
+            words.extend(last.iter().cloned());
+        }
+        let endings = ["s", "ies", "ied", "ed", "eedly", "ing", "ingly", "ly", "ational", "iveness", "ment", "e", "ll"];
+        words.extend(words[..26 + 676].to_vec().iter().flat_map(|w| endings.map(|e| format!("{w}{e}"))));
+        for word in words {
+            let mut stems = Vec::new();
+            stemmer.token_stream(&word).process(&mut |t| stems.push(t.text.clone()));
+            assert_eq!(stems.len(), 1);
+            assert_eq!(stems[0].chars().next(), word.chars().next(), "{word}");
+        }
+    }
 
     fn doc(url: &str, network: Network, title: &str, content_hash: &str) -> IndexedDoc {
         IndexedDoc {
